@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.1.2
+readonly LEO_VERSION=1.2.0
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -409,6 +409,58 @@ ssh_history() (
         if command -v less >/dev/null; then LESSSECURE=1 less -FX "$report"; else cat "$report"; fi
     fi
 )
+server_dashboard() {
+    local dns containers services packages virt choice_dashboard
+    heading "$(hostname)  ·  ${PRETTY_NAME:-Ubuntu}"
+    printf '  %s  ·  %s  ·  %s\n' "$(uname -r)" "$(uname -m)" "$(date '+%F %R %Z')"
+    virt=$(systemd-detect-virt 2>/dev/null)
+    printf '  Среда: %s  ·  Доступно CPU: %s\n' "${virt:-неизвестно}" "$(nproc)"
+    awk '{printf "  Время работы: %d д %d ч %d мин\n", $1/86400, ($1%86400)/3600, ($1%3600)/60}' /proc/uptime
+    awk '{printf "  Нагрузка за 1 / 5 / 15 мин: %s / %s / %s\n",$1,$2,$3}' /proc/loadavg
+    heading 'Ресурсы'
+    awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {avail=$2}
+         END {if(total) printf "  RAM       %.1f / %.1f ГиБ занято  ·  %.1f ГиБ доступно\n",(total-avail)/1048576,total/1048576,avail/1048576}' /proc/meminfo
+    df -h --output=target,used,size,avail,pcent -x tmpfs -x devtmpfs -x squashfs |
+        awk 'NR>1 {printf "  %-8s  %s / %s занято (%s)  ·  %s свободно\n",$1,$2,$3,$5,$4}'
+    heading 'Сеть и DNS'
+    ip -brief address show scope global | awk '{$2=""; print "  "$0}'
+    ip -4 route show default | sed 's/^/  IPv4  /'
+    ip -6 route show default | sed 's/^/  IPv6  /'
+    dns=$(resolvectl dns 2>/dev/null | awk -F ": " 'NF>1 && length($2) {print "  DNS  "$0}')
+    if [[ -z $dns && -r /etc/resolv.conf ]]; then
+        dns=$(awk '$1=="nameserver"{print "  DNS  "$2"  (/etc/resolv.conf)"}' /etc/resolv.conf)
+    fi
+    printf '%s\n' "${dns:-  DNS-серверы не определены.}"
+    heading 'Работающие службы'
+    if services=$(systemctl list-units --type=service --state=running --no-legend --no-pager --plain); then
+        printf '%s\n' "$services" | awk 'NF {sub(/\.service$/,"",$1); printf "  %s\n",$1}' | paste - - - | expand -t 24
+    else
+        warn 'Список служб недоступен.'
+    fi
+    heading 'Docker · контейнеры'
+    if ! command -v docker >/dev/null; then
+        echo '  Docker CLI не установлен.'
+    elif containers=$(timeout 5 docker --host unix:///var/run/docker.sock ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null); then
+        if [[ -z $containers ]]; then echo '  Контейнеров нет.'; else
+            printf '%s\n' "$containers" | awk -F '\t' '{printf "  %s  ·  %s\n    %s\n",$1,$3,$2}'
+        fi
+    else
+        warn 'Локальный Docker Engine недоступен.'
+    fi
+    heading 'Установленные программы · пакеты dpkg'
+    packages=$(dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\n' |
+        awk -F '\t' '$1=="installed" {print $2 "\t" $3}') || return 1
+    printf '  Всего пакетов: %s\n' "$(printf '%s\n' "$packages" | awk 'NF{n++} END{print n+0}')"
+    printf '%s\n' "$packages" | awk -F '\t' '
+        $1 ~ /^(nginx|apache2|caddy|haproxy|traefik|postgresql(-[0-9]+)?|mysql-server|mariadb-server|redis-server|valkey-server|docker.io|docker-ce|containerd.io|bind9|unbound|dnsmasq|openssh-server|wireguard-tools|postfix|dovecot-core|rinetd|ufw)$/ {
+            printf "  %-20s %s\n",$1,$2
+        }'
+    ask 'Все пакеты и версии — P, вернуться в меню — Enter' choice_dashboard
+    if [[ $choice_dashboard == [pP] ]]; then
+        if command -v less >/dev/null; then LESSSECURE=1 less -FX <<< "$packages"; else printf '%s\n' "$packages"; fi
+    fi
+}
+
 menu_help() {
     case $1 in
         0) heading '0 · Выход'
@@ -486,6 +538,11 @@ IP и метод входа для каждой попытки. В просмо�
 После очистки или ротации журналов отчёт охватывает только сохранившиеся записи.
 HELP
             ;;
+        9) heading '9 · Обзор сервера'
+            printf '%s\n' 'Снимок на момент открытия: система, ресурсы, сеть, DNS и службы systemd.' \
+                'Для локального Docker показаны имена, образы и состояния всех контейнеров.' \
+                'Введите P для просмотра пакетов dpkg с версиями. В less клавиша / ищет, q закрывает список.'
+            ;;
     esac
 }
 check_version() {
@@ -517,13 +574,13 @@ main() {
         heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(hostname -s)"
         printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
-            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  0  Выход'
+            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' '  0  Выход'
         echo '  Справка: номер и ?, например 1? или 6?'
         ask 'Выберите действие' choice
         case $choice in
-            [0-8]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
+            [0-9]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
-            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 0|q) return 0;;
+            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
