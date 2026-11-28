@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.3.1
+readonly LEO_VERSION=1.3.2
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -662,7 +662,6 @@ main() {
     [[ $EUID == 0 ]] || { warn 'Запустите через sudo.'; return 1; }
     source /etc/os-release || return 1
     case "$ID/$VERSION_ID" in ubuntu/24.*|ubuntu/26.*) ;; *) warn 'Требуется Ubuntu 24.x или 26.x.'; return 1;; esac
-    exec </dev/tty || return 1
     exec 9>/run/leo-menu.lock || return 1
     flock -n 9 || { warn 'Меню уже открыто в другой сессии.'; return 1; }
     check_version
@@ -684,4 +683,4 @@ main() {
         else printf '%sГотово.%s\n' "$green" "$reset"; fi
     done
 }
-if [[ ${BASH_SOURCE[0]:-} == "$0" || -z ${BASH_SOURCE[0]:-} ]]; then main; fi
+if [[ ${BASH_SOURCE[0]:-} == "$0" || -z ${BASH_SOURCE[0]:-} ]]; then main </dev/tty; fi
