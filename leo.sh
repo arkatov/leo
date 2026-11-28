@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.5.2
+readonly LEO_VERSION=1.6.0
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -579,6 +579,71 @@ firewall_menu() {
     ufw status numbered
 }
 
+dns_menu() (
+    heading 'DNS · системный резолвер'
+    local service=systemd-resolved.service folder=/etc/systemd/resolved.conf.d
+    local file="$folder/99-leo-dot.conf" marker='# Managed by LEO: Google DoT'
+    local mode tmp global
+    if ! command -v resolvectl >/dev/null || ! systemctl is-active --quiet "$service"; then
+        warn 'systemd-resolved недоступен. Текущие DNS-серверы:'
+        awk '$1=="nameserver"{print "  "$2}' /etc/resolv.conf
+        return
+    fi
+    resolvectl --no-pager status || return 1
+    printf '\n  1  Включить Google DNS over TLS\n  2  Убрать настройку LEO\n'
+    ask 'Выберите действие (Enter — назад):' mode
+    case $mode in '') return 0;; 1|2) ;; *) return 1;; esac
+    if [[ -L $file || ( -e $file && ! -f $file ) ]] ||
+       { [[ -f $file ]] && ! grep -Fxq "$marker" "$file"; }; then
+        warn "Путь $file занят сторонней конфигурацией."; return 1
+    fi
+    if [[ $mode == 1 ]]; then
+        if ! awk '$1=="nameserver" {n++; if($2!="127.0.0.53" && $2!="127.0.0.54") other++}
+                   END {exit !(n && !other)}' /etc/resolv.conf; then
+            warn 'В /etc/resolv.conf используется другой DNS. Сначала настройте системный stub systemd-resolved.'; return 1
+        fi
+        echo 'Основной DNS: 8.8.8.8 и 8.8.4.4, TLS с проверкой dns.google, исходящий TCP 853.'
+        echo 'Домены VPN и DNS с отдельной маршрутизацией могут использовать настройки интерфейса.'
+    else
+        [[ -f $file ]] || { echo 'Настройка LEO отсутствует.'; return 0; }
+        echo 'Удалить настройку LEO и применить остальные параметры systemd-resolved?'
+    fi
+    yes || return 0
+    install -d "$folder" || return 1
+    tmp=$(mktemp -d "$folder/.leo-dot.XXXXXXXX") || return 1
+    local changed=0
+    finish_dns() {
+        if (( changed )); then
+            warn 'Восстанавливаю предыдущую конфигурацию DNS.'
+            if [[ -f $tmp/previous ]]; then mv -f "$tmp/previous" "$file"; else rm -f "$file"; fi &&
+                systemctl restart "$service" || { warn "Ошибка отката. Проверьте $file и $tmp."; return 1; }
+        fi
+        rm -f "$tmp/new" "$tmp/previous" && rmdir "$tmp"
+    }
+    trap finish_dns EXIT
+    trap 'exit 1' INT TERM HUP
+    if [[ -f $file ]]; then cp -p "$file" "$tmp/previous" || return 1; fi
+    if [[ $mode == 1 ]]; then
+        printf '%s\n' "$marker" '[Resolve]' 'DNS=' 'DNS=8.8.8.8#dns.google 8.8.4.4#dns.google' \
+            'FallbackDNS=' 'Domains=~.' 'DNSOverTLS=yes' > "$tmp/new" || return 1
+        chmod 644 "$tmp/new" || return 1
+        changed=1
+        mv -f "$tmp/new" "$file" || return 1
+    else
+        changed=1
+        rm "$file" || return 1
+    fi
+    systemctl restart "$service" || return 1
+    if [[ $mode == 1 ]]; then
+        global=$(resolvectl --no-pager status | awk '/^Link [0-9]+/{links=1} !links') || return 1
+        [[ $global == *'+DNSOverTLS'* && $global == *'8.8.8.8#dns.google'* && $global == *'~.'* ]] ||
+            { warn 'Активные глобальные настройки отличаются от выбранных.'; return 1; }
+    fi
+    timeout 12 resolvectl --cache=no --protocol=dns query example.org || return 1
+    changed=0
+    echo 'Настройки применены. Системный DNS-запрос выполнен.'
+)
+
 server_name() { hostname -f 2>/dev/null || hostname; }
 swap_status() {
     heading 'Swap · подкачка'
@@ -916,6 +981,10 @@ HELP
             echo 'Показывает число TCP-соединений на локальный порт (суммарно по адресам), потоки DNAT по conntrack, процессы, публикации Docker, пробросы и действующие правила UFW.'
             echo 'Разрешение добавляется в конец, блокировка — в начало. Оба действия касаются входящего трафика.'
             echo 'Для снятия выберите номер отдельной строки UFW, включая ранее созданные входящие правила. SSH и обнаруженные пробросы защищены.' ;;
+        13) heading '13 · DNS и шифрование'
+            echo 'Показывает DNS и домены маршрутизации для каждого интерфейса. Google DoT использует исходящий TCP 853.'
+            echo 'LEO сохраняет глобальную настройку systemd-resolved, проверяет запрос без кэша и при ошибке возвращает прежнюю конфигурацию.'
+            echo 'Действие 2 удаляет только файл LEO. VPN и отдельные домены могут применять свои параметры DNS.' ;;
     esac
 }
 check_version() {
@@ -947,13 +1016,13 @@ main() {
         heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(server_name)"
         printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
-            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' ' 11  Пользователи и доступ по SSH' ' 12  Фаервол и порты' '  0  Выход'
+            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' ' 11  Пользователи и доступ по SSH' ' 12  Фаервол и порты' ' 13  DNS и шифрование (DoT)' '  0  Выход'
         echo '  Справка: номер и ?, например 1? или 6?'
         ask 'Выберите действие' choice
         case $choice in
-            [0-9]\?|1[012]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
+            [0-9]\?|1[0-3]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
-            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 11) ssh_access;; 12) firewall_menu;; 0|q) return 0;;
+            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 11) ssh_access;; 12) firewall_menu;; 13) dns_menu;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
