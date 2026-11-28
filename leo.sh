@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.1.1
+readonly LEO_VERSION=1.1.2
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
-title_color='' green='' yellow='' reset=''
+action_color='' title_color='' green='' yellow='' reset=''
 if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
-    title_color=$'\033[1;92m' green=$'\033[1;32m' yellow=$'\033[1;33m' reset=$'\033[0m'
+    action_color=$'\033[1;96m' title_color=$'\033[1;92m' green=$'\033[1;32m' yellow=$'\033[1;33m' reset=$'\033[0m'
 fi
 heading() { printf '\n%s━━ %s ━━%s\n' "$title_color" "$1" "$reset"; }
 warn() { printf '%s%s%s\n' "$yellow" "$*" "$reset" >&2; }
-ask() { read -r -p "$1 " "$2" || exit 0; }
+ask() {
+    printf '\n%s❯ %s%s ' "$action_color" "$1" "$reset" >&2
+    read -r "$2" || exit 0
+}
 yes() {
     local answer
     while true; do
@@ -516,7 +519,7 @@ main() {
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
             '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  0  Выход'
         echo '  Справка: номер и ?, например 1? или 6?'
-        ask 'Выберите действие ›' choice
+        ask 'Выберите действие' choice
         case $choice in
             [0-8]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
