@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.5.1
+readonly LEO_VERSION=1.5.2
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -241,7 +241,46 @@ UNIT
     [[ $iface != '*' ]] || iface=''
     offer_ufw "$id" "$proto" "$port" "${target%:*}" "${target##*:}" "$iface"
 }
+port_activity() {
+    heading 'Локальные порты · соединения сейчас'
+    ss -H -antup | awk '
+        function port(endpoint) {sub(/^.*:/,"",endpoint); return endpoint}
+        $1=="tcp" && $2=="ESTAB" {count[port($5)]++; total++}
+        ($1=="tcp" && $2=="LISTEN") || ($1=="udp" && $2=="UNCONN") {
+            n++; proto[n]=$1; addr[n]=$5; proc[n]=$7
+            sub(/^[[:space:]]+/,"",proc[n])
+        }
+        END {
+            printf "  TCP ESTABLISHED всего: %d (включая исходящие)\n",total
+            print "  Протокол  Локальный адрес               Связей на порту   Процесс"
+            for(i=1;i<=n;i++) printf "  %-8s  %-28s  %-16s  %s\n",toupper(proto[i]),addr[i],
+                (proto[i]=="udp"?"—":count[port(addr[i])]+0),(proc[i]==""?"—":proc[i])
+        }' || return 1
+    heading 'Пробросы DNAT · активные потоки'
+    local -a reader
+    if [[ -r /proc/net/nf_conntrack ]]; then reader=(cat /proc/net/nf_conntrack)
+    elif command -v conntrack >/dev/null; then reader=(conntrack -L)
+    else echo '  Статистика недоступна: отсутствует источник conntrack.'; return 0; fi
+    "${reader[@]}" 2>/dev/null | awk '
+        {
+            proto=""; state=""; dst=""; dport=""; src=""; sport=""; seen=0
+            for(i=1;i<=NF;i++){
+                if($i=="tcp" || $i=="udp") proto=$i
+                if($i=="ESTABLISHED") state=$i
+                split($i,f,"=")
+                if(f[1]=="src"){seen++; if(seen==2) src=f[2]}
+                if(f[1]=="dst" && seen==1) dst=f[2]
+                if(f[1]=="dport" && seen==1) dport=f[2]
+                if(f[1]=="sport" && seen==2) sport=f[2]
+            }
+            if(src!="" && dport!="" && (dst!=src || dport!=sport) && (proto=="udp" || (proto=="tcp" && state!="")))
+                counts[toupper(proto)"  " dst "  :" dport " → " src "  :" sport]++
+        }
+        END {for(k in counts) {found++; printf "  %s  ·  %d\n",k,counts[k]} if(!found) print "  В выборке нет активных потоков DNAT."}' ||
+        warn 'Не удалось прочитать статистику conntrack.'
+}
 list_ports() {
+    port_activity || return 1
     list_managed_ports
     if command -v iptables >/dev/null; then show_iptables || return 1; fi
     if command -v nft >/dev/null; then
@@ -468,8 +507,7 @@ firewall_port_clear() {
     done
 }
 firewall_menu() {
-    heading 'Порты · адрес, процесс и PID'
-    ss -H -lntup | awk '{printf "  %-3s  %-28s %s\n",toupper($1),$5,($7==""?"—":$7)}' || return 1
+    port_activity || return 1
     if command -v docker >/dev/null; then
         heading 'Docker · контейнер и порты'
         timeout 5 docker --host unix:///var/run/docker.sock ps --format '  {{.Names}}  {{.Ports}}' || warn 'Docker недоступен.'
@@ -875,7 +913,7 @@ HELP
             echo 'Список учётных записей с оболочкой, эффективные параметры SSH и отпечатки ключей выбранного пользователя.'
             echo 'Смена режима действует на сервер. Проверьте вход во второй сессии и подтвердите сохранение.' ;;
         12) heading '12 · Фаервол и порты'
-            echo 'Показывает слушающие процессы, публикации Docker, пробросы и действующие правила UFW.'
+            echo 'Показывает число TCP-соединений на локальный порт (суммарно по адресам), потоки DNAT по conntrack, процессы, публикации Docker, пробросы и действующие правила UFW.'
             echo 'Разрешение добавляется в конец, блокировка — в начало. Оба действия касаются входящего трафика.'
             echo 'Для снятия выберите номер отдельной строки UFW, включая ранее созданные входящие правила. SSH и обнаруженные пробросы защищены.' ;;
     esac
