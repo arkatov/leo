@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.3.3
+readonly LEO_VERSION=1.4.0
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -495,6 +495,103 @@ swap_menu() (
     }
     systemctl enable "$service" && swap_status
 )
+login_users() {
+    getent passwd | awk -F: '$7!="" && $7 !~ /\/(nologin|false|sync|halt|shutdown)$/ {print $1 "  ·  " $7}'
+}
+ssh_access() (
+    heading 'Пользователи и доступ по SSH'
+    login_users
+    ask 'Имя пользователя, * — все учётные записи, Enter — назад:' account
+    if [[ $account == '*' ]]; then
+        getent passwd | awk -F: '{print $1 "  ·  UID " $3 "  ·  " $7}'
+        ask 'Имя пользователя для просмотра ключей (Enter — назад):' account
+    fi
+    [[ -n $account ]] || return 0
+    [[ $account =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*[$]?$ ]] || return 1
+    local entry uid home cfg files file count=0 prints client cport server sport context host
+    entry=$(getent passwd "$account") || { warn 'Пользователь не найден.'; return 1; }
+    IFS=: read -r _ _ uid _ _ home _ <<< "$entry"
+    read -r client cport server sport <<< "${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 22}"
+    host=$client
+    context="user=$account,addr=$client,host=$host,laddr=$server,lport=$sport"
+    cfg=$(/usr/sbin/sshd -T -C "$context") || return 1
+    heading "SSH · $account"
+    printf '%s\n' "$cfg" | awk '$1 ~ /^(authenticationmethods|passwordauthentication|pubkeyauthentication|permitrootlogin|kbdinteractiveauthentication|authorizedkeyscommand|trustedusercakeys)$/ {print "  "$0}'
+    files=$(awk '$1=="authorizedkeysfile" {$1=""; print}' <<< "$cfg")
+    local -a paths
+    read -ra paths <<< "$files"
+    for file in "${paths[@]}"; do
+        [[ $file != none ]] || continue
+        file=${file//%h/$home}; file=${file//%u/$account}; file=${file//%U/$uid}
+        [[ $file == /* ]] || file="$home/$file"
+        if prints=$(timeout 4 runuser -u "$account" -- ssh-keygen -E sha256 -lf "$file" 2>/dev/null); then
+            printf '  %s\n' "$file"
+            awk '$2 ~ /^SHA256:/ {print "    "$2"  "$NF}' <<< "$prints"
+            ((count+=1))
+        fi
+    done
+    ((count)) || echo 'В настроенных файлах пользователя читаемые ключи не найдены.'
+    printf '%s\n' 'Политика сервера для новых соединений:' '  1  Разрешить пароль или ключ' '  2  Только публичный ключ' '  Enter  Назад'
+    local mode password methods
+    ask 'Выберите режим' mode
+    case $mode in
+        '') return 0;;
+        1) password=yes; methods=any;;
+        2) password=no; methods=publickey
+           if (( count == 0 )) && grep -Fxq 'authorizedkeyscommand none' <<< "$cfg" &&
+               grep -Fxq 'trustedusercakeys none' <<< "$cfg"; then
+               warn 'Сначала добавьте ключ для выбранного пользователя.'; return 1
+           fi
+           echo "До применения проверьте вход по ключу для $account в отдельной SSH-сессии."
+           yes || return 0;;
+        *) return 1;;
+    esac
+    echo "Будут установлены PasswordAuthentication $password и AuthenticationMethods $methods."
+    echo 'Интерактивная аутентификация PAM (включая OTP этим способом) будет выключена.'
+    echo 'Изменение действует глобально. Блоки Match и ограничения root могут задавать исключения.'
+    echo 'После применения откройте новое SSH-соединение. Без подтверждения настройки будут возвращены.'
+    yes || return 0
+    local target=/etc/ssh/sshd_config.d/00-leo-access.conf backup timer
+    /usr/sbin/sshd -t || return 1
+    backup=$(mktemp -d /run/leo-ssh.XXXXXXXX) || return 1
+    timer="leo-ssh-rollback-${backup##*.}"
+    if [[ -e $target ]]; then cp -p "$target" "$backup/original" || return 1; fi
+    cat > "$backup/rollback" <<'ROLLBACK' || return 1
+#!/bin/bash
+set -e
+cd "$(dirname "$0")"
+target=/etc/ssh/sshd_config.d/00-leo-access.conf
+exec 8>lock
+flock 8
+[[ -f armed ]] || exit 0
+if [[ -f original ]]; then cp -p original "$target"; else rm -f "$target"; fi
+/usr/sbin/sshd -t && systemctl reload ssh.service
+rm -f armed
+ROLLBACK
+    touch "$backup/armed" || return 1
+    systemd-run --quiet --unit="$timer" --on-active=3min /bin/bash "$backup/rollback" || return 1
+    trap 'bash "$backup/rollback"' EXIT
+    printf 'PasswordAuthentication %s\nPubkeyAuthentication yes\nKbdInteractiveAuthentication no\nAuthenticationMethods %s\n' "$password" "$methods" > "$backup/new" &&
+        install -m 644 "$backup/new" "$target" && /usr/sbin/sshd -t || return 1
+    cfg=$(/usr/sbin/sshd -T -C "$context") || return 1
+    local option
+    for option in "passwordauthentication $password" "authenticationmethods $methods" "pubkeyauthentication yes" "kbdinteractiveauthentication no"; do
+        grep -Fxq "$option" <<< "$cfg" || { warn 'Другая директива SSH имеет приоритет. Возвращаю настройки.'; return 1; }
+    done
+    systemctl reload ssh.service || return 1
+    printf '\n%s❯ Проверьте новый вход. Сохранить настройки? [Y/N] (120 секунд) %s' "$action_color" "$reset" >&2
+    local answer
+    if read -r -t 120 answer && [[ $answer == [yY] ]]; then
+        (flock -x 8 && test -f "$backup/armed" && rm "$backup/armed") 8>"$backup/lock" || return 1
+    else
+        bash "$backup/rollback" || return 1
+        echo 'Восстановлены предыдущие настройки.'
+    fi
+    trap - EXIT
+    systemctl stop "$timer.timer" || return 1
+    rm -f "$backup"/{rollback,lock,original,new} && rmdir "$backup"
+)
+
 server_dashboard() {
     local dns containers services packages virt choice_dashboard
     heading "$(server_name)  ·  ${PRETTY_NAME:-Ubuntu}"
@@ -522,6 +619,8 @@ server_dashboard() {
         dns=$(awk '$1=="nameserver"{print "  DNS  "$2"  (/etc/resolv.conf)"}' /etc/resolv.conf)
     fi
     printf '%s\n' "${dns:-  DNS-серверы не определены.}"
+    heading 'Пользователи с оболочкой'
+    login_users
     heading 'Работающие службы'
     if services=$(systemctl list-units --type=service --state=running --no-legend --no-pager --plain); then
         printf '%s\n' "$services" | awk 'NF {sub(/\.service$/,"",$1); printf "  %s\n",$1}' | paste - - - | expand -t 24
@@ -640,6 +739,9 @@ HELP
                 'Базовая цель по RAM: до 2 ГиБ — 2 ГиБ swap, до 8 — 4 ГиБ, выше — 8 ГиБ.' \
                 'LEO вычитает активную подкачку и оставляет минимум 1 ГиБ свободного места.' \
                 'После подтверждения LEO выделяет место, включает подкачку и автозапуск через systemd.' ;;
+        11) heading '11 · Пользователи и SSH'
+            echo 'Список учётных записей с оболочкой, эффективные параметры SSH и отпечатки ключей выбранного пользователя.'
+            echo 'Смена режима действует на сервер. Проверьте вход во второй сессии и подтвердите сохранение.' ;;
     esac
 }
 check_version() {
@@ -671,13 +773,13 @@ main() {
         heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(server_name)"
         printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
-            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' '  0  Выход'
+            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' ' 11  Пользователи и доступ по SSH' '  0  Выход'
         echo '  Справка: номер и ?, например 1? или 6?'
         ask 'Выберите действие' choice
         case $choice in
-            [0-9]\?|10\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
+            [0-9]\?|1[01]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
-            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 0|q) return 0;;
+            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 11) ssh_access;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
