@@ -50,8 +50,14 @@ UNIT
 list_managed_ports() {
     local file id service state
     heading 'Пробросы LEO'
+    local nat
+    for nat in "$dir"/*.json; do
+        [[ -f $nat ]] || break
+        id=${nat##*/}; id=${id%.json}
+        printf '  %s  DNAT  %s  %s\n' "$id" "$(systemctl is-active "leo-nat@$id")" "$(systemctl is-enabled "leo-nat@$id")"
+    done
     local files=("$dir"/*.conf)
-    if [[ ! -e ${files[0]} ]]; then echo 'В LEO нет сохранённых правил.'; return; fi
+    if [[ ! -e ${files[0]} ]]; then [[ -f $nat ]] || echo 'В LEO нет сохранённых правил.'; return 0; fi
     for file in "${files[@]}"; do
         id=${file##*/}; id=${id%.conf}; service="leo-port@$id"
         state=$(systemctl is-active "$service")
@@ -59,8 +65,7 @@ list_managed_ports() {
         awk '$1=="0.0.0.0"{printf ":%s → %s:%s\n",$2,$3,$4}' "$file"
     done
 }
-list_ports() {
-    list_managed_ports
+show_iptables() {
     heading 'Системные пробросы IPv4 · iptables DNAT'
     command -v iptables >/dev/null || { warn 'iptables недоступен.'; return 1; }
     iptables -t nat -S | awk '
@@ -78,13 +83,173 @@ list_ports() {
         }
         END { if (!found) print "  В таблице NAT нет правил DNAT." }'
 }
-ufw_active() { command -v ufw >/dev/null && ufw status | grep -Fx 'Status: active' >/dev/null; }
-remove_one() {
-    local id=$1 profile="LEO-$1"
-    if [[ -e /etc/ufw/applications.d/$profile ]]; then
-        ufw --force delete allow "$profile" || return 1
-        rm -f "/etc/ufw/applications.d/$profile" || return 1
+# Keep the helper embedded so the GitHub one-line launcher remains self-contained.
+nat_helper() {
+    cat <<'PYTHON'
+#!/usr/bin/python3
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+action, filename = sys.argv[1:3]
+path = Path(filename)
+old = json.loads(path.read_text())
+chain = old[1]
+spec = old[2:]
+tag = ["-m", "comment", "--comment", "leo:" + path.stem]
+jump = spec.index("-j")
+owned = spec.copy()
+if "--comment" in owned:
+    owned[owned.index("--comment") + 1] = tag[-1]
+else:
+    owned[jump:jump] = tag
+base = ["iptables", "-w", "5", "-t", "nat"]
+
+def run(*args):
+    subprocess.run(base + list(args), check=True)
+
+def exists(rule):
+    return subprocess.run(base + ["-C", chain] + rule).returncode == 0
+
+def saved_without(rule):
+    saved = Path("/etc/iptables/rules.v4")
+    if not saved.exists():
+        return
+    lines = saved.read_bytes().splitlines(keepends=True)
+    keep = []
+    table = ""
+    for line in lines:
+        text = line.decode().strip()
+        if text.startswith("*"):
+            table = text
+        if table == "*nat" and text.startswith("-A ") and shlex.split(text) == rule:
+            continue
+        keep.append(line)
+    if keep != lines:
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=saved.parent, delete=False) as f:
+            f.writelines(keep)
+            os.fchmod(f.fileno(), saved.stat().st_mode & 0o777)
+            os.fchown(f.fileno(), saved.stat().st_uid, saved.stat().st_gid)
+        os.replace(f.name, saved)
+
+if action == "start":
+    if exists(spec):
+        if not exists(owned):
+            rules = subprocess.check_output(base + ["-S", chain], text=True)
+            rows = [shlex.split(x) for x in rules.splitlines() if x.startswith("-A ")]
+            run("-R", chain, str(rows.index(old) + 1), *owned)
+        else:
+            run("-D", chain, *spec)
+    elif not exists(owned):
+        run("-A", chain, *owned)
+elif action == "delete":
+    saved_without(old)
+    saved_without(["-A", chain] + owned)
+    if exists(owned):
+        run("-D", chain, *owned)
+PYTHON
+}
+offer_ufw() {
+    local id=$1 p=$2 port=$3 ip=${4:-} dest=${5:-} iface=${6:-} bind=${7:-0.0.0.0/0}
+    command -v ufw >/dev/null || { echo 'UFW не установлен.'; return 0; }
+    ufw status || return 1
+    local profile="LEO-$id" ruleport=$port
+    local -a rule
+    if [[ -n $ip ]]; then
+        rule=(route allow)
+        [[ -z $iface ]] || rule+=(in on "$iface")
+        rule+=(to "$ip" app "$profile")
+        ruleport=$dest
+    else
+        rule=(allow to "$bind" app "$profile")
     fi
+    printf 'Разрешить %s/%s в UFW для %s? При выключенном UFW правило сохранится.\n' "$ruleport" "$p" "${ip:-$bind}"
+    yes || return 0
+    [[ ! -e /etc/ufw/applications.d/$profile ]] || { warn "Профиль $profile уже существует."; return 1; }
+    printf '[%s]\ntitle=LEO %s\ndescription=LEO port relay\nports=%s/%s\n' "$profile" "$id" "$ruleport" "$p" > "/etc/ufw/applications.d/$profile" || return 1
+    printf '%s\n' "${rule[@]}" > "$dir/$id.ufw" || return 1
+    ufw "${rule[@]}"
+
+}
+adopt_port() {
+    command -v python3 >/dev/null || { warn "Для переноса требуется python3."; return 1; }
+    local selected row id config proto port target iface service
+    local -a rows=()
+    while IFS= read -r row; do rows+=("$row"); done < <(
+        iptables -t nat -S PREROUTING | python3 -c '
+import json, shlex, sys
+for line in sys.stdin:
+    a = shlex.split(line)
+    def val(k): return a[a.index(k)+1] if k in a else ""
+    if val("-j") != "DNAT" or val("-p") not in ("tcp","udp") or not val("--dport").isdigit(): continue
+    if any(x.startswith("leo:") for x in a): continue
+    target = val("--to-destination")
+    if target.count(":") != 1: continue
+    print(val("-p"), val("--dport"), target, val("-i") or "*", json.dumps(a), sep="|")')
+    (( ${#rows[@]} )) || { echo 'Нет доступных для переноса правил PREROUTING с одним TCP/UDP-портом.'; return 0; }
+    local n=0
+    for row in "${rows[@]}"; do
+        IFS='|' read -r proto port target iface config <<< "$row"
+        printf '  %d  %s/%s → %s (%s)\n' "$((++n))" "$port" "$proto" "$target" "$iface"
+    done
+    ask 'Номер проброса для переноса в LEO (Enter — назад):' selected
+    [[ -n $selected ]] || return 0
+    [[ $selected =~ ^[1-9][0-9]{0,4}$ ]] && (( selected <= n )) || return 1
+    IFS='|' read -r proto port target iface config <<< "${rows[selected-1]}"
+    ip_ok "${target%:*}" && port_ok "${target##*:}" && port_ok "$port" || return 1
+    id="$port-$proto"; service="leo-nat@$id.service"
+    [[ ! -e $dir/$id.conf && ! -e $dir/$id.json ]] || { warn 'В LEO уже есть правило с таким ID.'; return 1; }
+    echo "Перенести $port/$proto → $target в LEO и включить автозапуск?"
+    yes || return 0
+    install -d -m 755 "$dir" /usr/local/lib/leo || return 1
+    nat_helper > /usr/local/lib/leo/nat.py || return 1
+    cat > /etc/systemd/system/leo-nat@.service <<'UNIT' || return 1
+[Unit]
+Description=LEO IPv4 DNAT %i
+After=netfilter-persistent.service ufw.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/lib/leo/nat.py start /etc/leo/ports/%i.json
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    printf '%s\n' "$config" > "$dir/$id.json" || return 1
+    systemctl daemon-reload && systemctl enable --now "$service" && systemctl is-enabled --quiet "$service" || return 1
+    [[ $iface != '*' ]] || iface=''
+    offer_ufw "$id" "$proto" "$port" "${target%:*}" "${target##*:}" "$iface"
+}
+list_ports() {
+    list_managed_ports
+    if command -v iptables >/dev/null; then show_iptables || return 1; fi
+    if command -v nft >/dev/null; then
+        heading 'nftables · правила DNAT и redirect (включая совместимые с iptables)'
+        nft -n list ruleset | awk '/^[[:space:]]*table /{t=$0} /[[:space:]](dnat|redirect)([[:space:]]|$)/{print t, $0}' || return 1
+    fi
+    if [[ -r /etc/rinetd.conf ]]; then
+        awk '/^[[:space:]]*[^#[:space:]]/ && NF>=4 {print "rinetd:",$1,$2,"→",$3,$4}' /etc/rinetd.conf
+    fi
+    if command -v iptables >/dev/null; then adopt_port; fi
+}
+remove_ufw() {
+    local id=$1 profile="LEO-$1"
+    local -a rule=(allow "$profile")
+    if [[ -f $dir/$id.ufw ]]; then mapfile -t rule < "$dir/$id.ufw"; fi
+    if [[ -e /etc/ufw/applications.d/$profile ]]; then
+        ufw --force delete "${rule[@]}" || return 1
+        rm -f "/etc/ufw/applications.d/$profile" "$dir/$id.ufw" || return 1
+    fi
+}
+remove_one() {
+    local id=$1
+    remove_ufw "$id" || return 1
     systemctl disable --now "leo-port@$id.service" || return 1
     rm -f "$dir/$id.conf"
 }
@@ -99,8 +264,25 @@ add_ports() (
     ip=${target%:*}; dest=${target##*:}
     [[ $target == *:* ]] && ip_ok "$ip" && port_ok "$dest" || { warn 'Проверьте IPv4 и порт.'; return 1; }
     for p in "${protocols[@]}"; do
+        if command -v iptables >/dev/null; then
+            local matches
+            matches=$(iptables -t nat -S | awk -v p="$p" -v port="$port" '
+                / -j DNAT / {
+                    proto=""; dport=""
+                    for (i=1;i<NF;i++) {
+                        if ($i=="-p") proto=$(i+1)
+                        if ($i=="--dport") dport=$(i+1)
+                    }
+                    if (proto==p && dport==port) print
+                }') || return 1
+            if [[ -n $matches ]]; then
+                warn "Для $port/$p уже есть DNAT. Выберите существующий проброс для переноса."
+                adopt_port
+                return
+            fi
+        fi
         sockets=$(ss -Han"${p:0:1}" "sport = :$port") || return 1
-        [[ ! -e $dir/$port-$p.conf && -z $sockets && ! -e /etc/ufw/applications.d/LEO-$port-$p ]] || {
+        [[ ! -e $dir/$port-$p.conf && ! -e $dir/$port-$p.json && -z $sockets && ! -e /etc/ufw/applications.d/LEO-$port-$p ]] || {
             warn "Порт $port/$p уже используется."; return 1; }
     done
     prepare_ports || return 1
@@ -117,20 +299,24 @@ add_ports() (
             sleep .1
         done
         ss -Hlnp"${p:0:1}" "sport = :$port" | grep -F "pid=$pid," >/dev/null || return 1
-        if ufw_active; then
-            printf '[%s]\ntitle=LEO %s\ndescription=LEO port relay\nports=%s/%s\n' "$profile" "$id" "$port" "$p" > "/etc/ufw/applications.d/$profile" || return 1
-            ufw allow "$profile" || return 1
-        fi
+        systemctl is-enabled --quiet "leo-port@$id.service" || return 1
     done
     trap - EXIT INT TERM
+    for p in "${protocols[@]}"; do offer_ufw "$port-$p" "$p" "$port" || return 1; done
 )
 delete_port() {
     local id
     list_managed_ports
     ask 'ID для удаления (например 8443-tcp):' id
-    [[ $id =~ ^([0-9]+)-(tcp|udp)$ && -f $dir/$id.conf ]] || { warn 'Нет такого правила.'; return 1; }
+    [[ $id =~ ^([0-9]+)-(tcp|udp)$ && ( -f $dir/$id.conf || -f $dir/$id.json ) ]] || { warn 'Нет такого правила.'; return 1; }
     yes || return 0
-    remove_one "$id"
+    if [[ -f $dir/$id.json ]]; then
+        remove_ufw "$id" && python3 /usr/local/lib/leo/nat.py delete "$dir/$id.json" &&
+            systemctl disable --now "leo-nat@$id.service" && rm "$dir/$id.json" || return 1
+    else
+        remove_one "$id" || return 1
+    fi
+
 }
 updates() {
     package unattended-upgrades || return 1
@@ -172,6 +358,35 @@ limit_logs() {
     printf '[Journal]\nSystemMaxUse=64M\nRuntimeMaxUse=16M\nMaxRetentionSec=7day\n' > /etc/systemd/journald.conf.d/99-leo.conf || return 1
     systemctl restart systemd-journald && journalctl --rotate --vacuum-size=64M --vacuum-time=7d
 }
+ssh_history() (
+    heading 'Попытки входа по SSH · последние 30 дней'
+    local report
+    report=$(mktemp) || return 1
+    trap 'rm -f "$report"' EXIT
+    journalctl --quiet --no-pager --since '30 days ago' -o short-iso \
+        -t sshd -t sshd-session -t sshd-auth | awk -v report="$report" '
+        NR==1 {first=$1}
+        /sshd[^: ]*\[[0-9]+\]: (Accepted|Failed) / {
+            for (i=3; i<=NF; i++) if ($i=="Accepted" || $i=="Failed") break
+            ok=($i=="Accepted"); if (ok) accepted++; else failed++
+            method=$(i+1); user=$(i+3)
+            if (user=="invalid" && $(i+4)=="user") user=$(i+5)
+            addr="?"
+            for (j=NF; j>i; j--) if ($j=="from") {addr=$(j+1); break}
+            gsub(/[[:cntrl:]]/, "?", user); gsub(/[[:cntrl:]]/, "?", addr)
+            printf "%s  %-6s %-20s %-40s %s\n", $1, (ok?"Успех":"Отказ"), user, addr, method > report
+        }
+        END {
+            if(first) print "Первая доступная запись sshd за период:",first
+            print "Успешных:",accepted+0,"  Отклонённых:",failed+0
+        }' || return 1
+    echo 'Сводка по сохранившимся записям systemd-journal. Очистка журнала сокращает историю.'
+    if [[ -s $report ]]; then
+        echo 'Показать время, пользователя, IP и метод для каждой попытки?'
+        yes || return 0
+        if command -v less >/dev/null; then LESSSECURE=1 less -FX "$report"; else cat "$report"; fi
+    fi
+)
 main() {
     [[ $EUID == 0 ]] || { warn 'Запустите через sudo.'; return 1; }
     source /etc/os-release || return 1
@@ -182,13 +397,13 @@ main() {
     local choice
     while true; do
         heading "LEO  ·  Ubuntu $VERSION_ID  ·  $(hostname -s)"
-        printf '%s\n' '  1  Пробросить порт' '  2  Посмотреть пробросы' '  3  Удалить проброс' \
+        printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
-            '  6  Очистить диск' '  7  Ограничить размер журналов' '  0  Выход'
+            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  0  Выход'
         ask 'Выберите действие ›' choice
         case $choice in
             1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
-            5) disk;; 6) clean_disk;; 7) limit_logs;; 0|q) return 0;;
+            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
