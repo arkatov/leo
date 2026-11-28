@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.6.2
+readonly LEO_VERSION=1.7.1
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -170,10 +170,19 @@ PYTHON
 offer_ufw() {
     local id=$1 p=$2 port=$3 ip=${4:-} dest=${5:-} iface=${6:-} bind=${7:-0.0.0.0/0}
     command -v ufw >/dev/null || { echo 'UFW не установлен.'; return 0; }
-    ufw status || return 1
+    local status
+    status=$(ufw status) || return 1
     local profile="LEO-$id" ruleport=$port
     local -a rule
     if [[ -n $ip ]]; then
+        if awk -v ip="$ip" -v port="$dest/$p" -v iface="$iface" '
+            $1==ip && $2==port && / ALLOW FWD / {
+                for(i=3;i<=NF;i++) if($i=="FWD" && $(i+1)=="Anywhere" &&
+                    (i+1==NF || ($(i+2)=="on" && $(i+3)==iface))) found=1
+            } END {exit !found}' <<< "$status"; then
+            echo "UFW: уже есть разрешение пересылки к $ip:$dest/$p."
+            return 0
+        fi
         rule=(route allow)
         [[ -z $iface ]] || rule+=(in on "$iface")
         rule+=(to "$ip" app "$profile")
@@ -181,13 +190,16 @@ offer_ufw() {
     else
         rule=(allow to "$bind" app "$profile")
     fi
+    printf '  UFW · %s\n' "${status%%$'\n'*}"
     printf 'Разрешить %s/%s в UFW для %s? При выключенном UFW правило сохранится.\n' "$ruleport" "$p" "${ip:-$bind}"
     yes || return 0
     [[ ! -e /etc/ufw/applications.d/$profile ]] || { warn "Профиль $profile уже существует."; return 1; }
     printf '[%s]\ntitle=LEO %s\ndescription=LEO port relay\nports=%s/%s\n' "$profile" "$id" "$ruleport" "$p" > "/etc/ufw/applications.d/$profile" || return 1
     printf '%s\n' "${rule[@]}" > "$dir/$id.ufw" || return 1
-    ufw "${rule[@]}"
-
+    if ! ufw "${rule[@]}"; then
+        warn "Ошибка UFW. Проверьте профиль $profile и состояние правил."
+        return 1
+    fi
 }
 sync_ports() {
     command -v iptables >/dev/null || return 0
@@ -217,7 +229,8 @@ for (proto,port), rules in groups.items():
     print(proto,port,target,val("-i") or "*",json.dumps(a),sep="|")') || return 1
     [[ -n $rows ]] || return 0
     prepare_nat || return 1
-    while IFS="|" read -r proto port target iface config; do
+    # Keep stdin on the terminal for nested UFW prompts.
+    while IFS="|" read -r -u 3 proto port target iface config; do
         port_ok "$port" || continue
         id="$port-$proto"; service="leo-nat@$id.service"
         if [[ -f $dir/$id.conf ]] || { [[ -f $dir/$id.json ]] && [[ $(cat "$dir/$id.json") != "$config" ]]; }; then
@@ -232,7 +245,7 @@ for (proto,port), rules in groups.items():
             [[ $iface != '*' ]] || iface=''
             offer_ufw "$id" "$proto" "$port" "${target%:*}" "${target##*:}" "$iface" || return 1
         fi
-    done <<< "$rows"
+    done 3<<< "$rows"
 }
 prepare_nat() {
     install -d -m 755 "$dir" /usr/local/lib/leo || return 1
@@ -327,7 +340,7 @@ remove_one() {
     rm -f "$dir/$id.conf"
 }
 add_ports() (
-    local port proto target ip dest p id sockets profile pid attempt
+    local port proto target ip dest p id sockets profile pid _
     local -a protocols added=()
     ask 'Входной порт (1–65535):' port
     port_ok "$port" || { warn 'Некорректный порт.'; return 1; }
@@ -365,7 +378,7 @@ add_ports() (
         id="$port-$p"; profile="LEO-$id"; added+=("$id")
         printf 'pidlogfile /run/leo-%s/rinetd.pid\n0.0.0.0 %s/%s %s %s/%s\n' "$id" "$port" "$p" "$ip" "$dest" "$p" > "$dir/$id.conf" || return 1
         systemctl enable --now "leo-port@$id.service" || return 1
-        for attempt in {1..20}; do
+        for _ in {1..20}; do
             pid=$(systemctl show -p MainPID --value "leo-port@$id")
             [[ $pid != 0 ]] && ss -Hlnp"${p:0:1}" "sport = :$port" | grep -F "pid=$pid," >/dev/null && break
             sleep .1
@@ -379,8 +392,8 @@ add_ports() (
 ports_menu() {
     local file id target choice selected
     local -a ids labels
+    sync_ports || warn 'Импорт завершён не полностью. Доступны сохранённые пробросы и просмотр правил.'
     while true; do
-        sync_ports || { warn 'Не удалось завершить синхронизацию пробросов.'; return 1; }
         heading 'Проброс портов'
         ids=(); labels=()
         for file in "$dir"/*.conf "$dir"/*.json; do
@@ -395,7 +408,8 @@ ports_menu() {
             printf '  [%d]  %s\n' "${#ids[@]}" "${labels[${#labels[@]}-1]}"
         done
         (( ${#ids[@]} )) || echo '  Управляемых пробросов нет.'
-        ask '1 — добавить, 2 — удалить, 3 — все пробросы и соединения, Enter — назад:' choice
+        printf '\n  1  Добавить проброс\n  2  Удалить по номеру\n  3  Все правила и соединения\n'
+        ask 'Действие (Enter — назад)' choice
         case $choice in
             '') return 0;;
             1) add_ports || warn 'Добавление не завершено.';;
@@ -771,7 +785,9 @@ swap_menu() (
             install -m 644 "$tmp/unit" "$unit" || { rm -f "$path"; return 1; }
     fi
     systemctl daemon-reload && systemctl start "$service" || {
-        if [[ -n ${tmp:-} ]] && ! swapon --noheadings --show=NAME | grep -Fx "$path" >/dev/null; then
+        local active_swap
+        if [[ -n ${tmp:-} ]] && active_swap=$(swapon --noheadings --show=NAME) &&
+            ! grep -Fxq "$path" <<< "$active_swap"; then
             rm -f "$unit" "$path"; systemctl daemon-reload
         fi
         return 1
@@ -791,10 +807,10 @@ ssh_access() (
     fi
     [[ -n $account ]] || return 0
     [[ $account =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*[$]?$ ]] || return 1
-    local entry uid home cfg files file count=0 prints client cport server sport context host
+    local entry uid home cfg files file count=0 prints client _ server sport context host
     entry=$(getent passwd "$account") || { warn 'Пользователь не найден.'; return 1; }
     IFS=: read -r _ _ uid _ _ home _ <<< "$entry"
-    read -r client cport server sport <<< "${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 22}"
+    read -r client _ server sport <<< "${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 22}"
     host=$client
     context="user=$account,addr=$client,host=$host,laddr=$server,lport=$sport"
     cfg=$(/usr/sbin/sshd -T -C "$context") || return 1
@@ -1023,8 +1039,13 @@ check_version() {
     else
         warn "Версия на GitHub: $latest. Запущена: $LEO_VERSION."
         echo 'Для обновления выйдите из меню и выполните:'
-        echo 'curl -fsSL -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/arkatov/leo/contents/leo.sh?ref=main&t=$(date +%s)" | sudo bash'
+        echo 'curl -fsSL https://github.com/arkatov/leo/releases/latest/download/leo.sh | sudo bash'
     fi
+}
+menu_section() {
+    printf '\n%s%s%s\n' "$title_color" "$1" "$reset"
+    shift
+    printf '  %s\n' "$@"
 }
 main() {
     [[ $EUID == 0 ]] || { warn 'Запустите через sudo.'; return 1; }
@@ -1033,13 +1054,15 @@ main() {
     exec 9>/run/leo-menu.lock || return 1
     flock -n 9 || { warn 'Меню уже открыто в другой сессии.'; return 1; }
     check_version
-    local choice
+    local choice host
+    host=$(server_name)
     while true; do
-        heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(server_name)"
-        printf '%s\n' '  1  Проброс портов' \
-            '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
-            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' ' 11  Пользователи и доступ по SSH' ' 12  Фаервол и порты' ' 13  DNS и шифрование (DoT)' '  0  Выход'
-        echo '  Справка: номер и ?, например 1? или 6?'
+        heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $host"
+        menu_section 'Система' ' 9  Обзор сервера' ' 5  Диски и свободное место' '10  Подкачка (Swap)'
+        menu_section 'Сеть' ' 1  Проброс портов' '12  Фаервол и соединения' '13  DNS и шифрование'
+        menu_section 'Доступ и безопасность' '11  Пользователи и настройки SSH' ' 8  История входов SSH' ' 4  Автообновления безопасности'
+        menu_section 'Обслуживание' ' 6  Очистка диска' ' 7  Лимиты журналов'
+        printf '\n   0  Выход     ·     Справка: номер и ?, например 1?\n'
         ask 'Выберите действие' choice
         case $choice in
             [014-9]\?|1[0-3]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
@@ -1048,7 +1071,7 @@ main() {
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
-        else printf '%sГотово.%s\n' "$green" "$reset"; fi
+        fi
     done
 }
 if [[ ${BASH_SOURCE[0]:-} == "$0" || -z ${BASH_SOURCE[0]:-} ]]; then main </dev/tty; fi

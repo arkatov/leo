@@ -7,10 +7,10 @@
 Выполните в интерактивном SSH-терминале с правами sudo:
 
 ```bash
-curl -fsSL -H 'Accept: application/vnd.github.raw+json' "https://api.github.com/repos/arkatov/leo/contents/leo.sh?ref=main&t=$(date +%s)" | sudo bash
+curl -fsSL https://github.com/arkatov/leo/releases/latest/download/leo.sh | sudo bash
 ```
 
-Команда загружает скрипт из ветки `main` и запускает с правами root. При старте LEO сверяет версию с GitHub. Введите номер для выполнения действия или добавьте вопросительный знак для справки, например `11?`. В главном меню `0` и `q` закрывают LEO.
+Команда загружает скрипт из последнего опубликованного релиза GitHub и запускает с правами root. При старте LEO сверяет версию с GitHub. Введите номер для выполнения действия или добавьте вопросительный знак для справки, например `11?`. В главном меню `0` и `q` закрывают LEO.
 
 ## Меню
 
