@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.6.1
+readonly LEO_VERSION=1.6.2
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -17,11 +17,11 @@ ask() {
 yes() {
     local answer
     while true; do
-        ask 'Продолжить? [Y/N]' answer
+        ask 'Продолжить? (y/n)' answer
         case $answer in
             Y|y) return 0;;
             N|n|'') return 1;;
-            *) warn 'Введите Y или N.';;
+            *) warn 'Введите y или n.';;
         esac
     done
 }
@@ -819,7 +819,7 @@ ROLLBACK
         grep -Fxq "$option" <<< "$cfg" || { warn 'Другая директива SSH имеет приоритет. Возвращаю настройки.'; return 1; }
     done
     systemctl reload ssh.service || return 1
-    printf '\n%s❯ Проверьте новый вход. Сохранить настройки? [Y/N] (120 секунд) %s' "$action_color" "$reset" >&2
+    printf '\n%s❯ Проверьте новый вход. Сохранить настройки? (y/n) (120 секунд) %s' "$action_color" "$reset" >&2
     local answer
     if read -r -t 120 answer && [[ $answer == [yY] ]]; then
         (flock -x 8 && test -f "$backup/armed" && rm "$backup/armed") 8>"$backup/lock" || return 1
@@ -947,7 +947,7 @@ HELP
 Первое подтверждение очищает кэш скачанных пакетов APT, переключает активный журнал
 и удаляет старые архивы journald до целевого размера 64 МБ. Активный журнал занимает дополнительное место.
 Второе подтверждение запускает apt-get autoremove для ненужных зависимостей, включая старые ядра,
-если их выбрал APT. Можно выполнить первую очистку и на вопрос об удалении пакетов ответить N.
+если их выбрал APT. Можно выполнить первую очистку и на вопрос об удалении пакетов ответить n.
 Удалённые записи исчезнут и из истории SSH. Постоянные лимиты задаёт пункт 7.
 HELP
             ;;
