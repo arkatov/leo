@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.1.0
+readonly LEO_VERSION=1.1.1
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 title_color='' green='' yellow='' reset=''
@@ -11,7 +11,17 @@ fi
 heading() { printf '\n%s━━ %s ━━%s\n' "$title_color" "$1" "$reset"; }
 warn() { printf '%s%s%s\n' "$yellow" "$*" "$reset" >&2; }
 ask() { read -r -p "$1 " "$2" || exit 0; }
-yes() { local answer; ask 'Продолжить? [д/N]' answer; [[ $answer == д || $answer == y ]]; }
+yes() {
+    local answer
+    while true; do
+        ask 'Продолжить? [Y/N]' answer
+        case $answer in
+            Y|y) return 0;;
+            N|n|'') return 1;;
+            *) warn 'Введите Y или N.';;
+        esac
+    done
+}
 port_ok() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 ip_ok() {
     local octet
