@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
+readonly LEO_VERSION=1.1.0
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 title_color='' green='' yellow='' reset=''
@@ -474,6 +475,22 @@ HELP
             ;;
     esac
 }
+check_version() {
+    local latest
+    printf 'LEO %s · проверяю версию…\n' "$LEO_VERSION"
+    latest=$(curl -fsS --connect-timeout 3 --max-time 8 \
+        "https://raw.githubusercontent.com/arkatov/leo/main/leo.sh?check=$(date +%s)-$RANDOM" |
+        sed -nE 's/^readonly LEO_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$/\1/p') || latest=''
+    if [[ ! $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        warn "Версию на GitHub проверить не удалось. Запущена $LEO_VERSION."
+    elif [[ $latest == "$LEO_VERSION" ]]; then
+        printf '%sВерсия актуальна.%s\n' "$green" "$reset"
+    else
+        warn "Версия на GitHub: $latest. Запущена: $LEO_VERSION."
+        echo 'Для обновления выйдите из меню и выполните:'
+        echo 'curl -fsSL "https://raw.githubusercontent.com/arkatov/leo/main/leo.sh?t=$(date +%s)" | sudo bash'
+    fi
+}
 main() {
     [[ $EUID == 0 ]] || { warn 'Запустите через sudo.'; return 1; }
     source /etc/os-release || return 1
@@ -481,9 +498,10 @@ main() {
     exec </dev/tty || return 1
     exec 9>/run/leo-menu.lock || return 1
     flock -n 9 || { warn 'Меню уже открыто в другой сессии.'; return 1; }
+    check_version
     local choice
     while true; do
-        heading "LEO  ·  Ubuntu $VERSION_ID  ·  $(hostname -s)"
+        heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(hostname -s)"
         printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
             '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  0  Выход'
