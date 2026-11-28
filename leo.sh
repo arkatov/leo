@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.5.0
+readonly LEO_VERSION=1.5.1
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -482,33 +482,48 @@ firewall_menu() {
     status=$(ufw status numbered) || return 1
     printf '%s\n' "$status"
     [[ $status == 'Status: active'* ]] || { echo 'UFW выключен.'; return 0; }
-    ask '1 — разрешить, 2 — блокировать, 3 — снять правило LEO, Enter — назад:' mode
+    ask '1 — разрешить, 2 — блокировать, 3 — снять правило по номеру, Enter — назад:' mode
     case $mode in '') return 0;; 1|2|3) ;; *) return 1;; esac
-    ask 'Порт и протокол (например 80/tcp):' port
-    proto=${port##*/}; port=${port%/*}
-    port_ok "$port" && [[ $proto == tcp || $proto == udp ]] || return 1
-    marker="leo-firewall-$port-$proto"
-    if [[ $mode != 3 ]] || grep -E "ALLOW.*# $marker$" <<< "$status" >/dev/null; then
-        firewall_port_clear "$port" "$proto" || return 1
+    local selected row rule_pattern
+    if [[ $mode == 3 ]]; then
+        ask 'Номер строки UFW для удаления (Enter — назад):' selected
+    else
+        ask 'Номер строки UFW или новый порт/протокол (Enter — назад):' selected
     fi
+    [[ -n $selected ]] || return 0
+    if [[ $selected =~ ^[1-9][0-9]{0,5}$ ]]; then
+        rule_pattern="^\[[[:space:]]*$selected\][[:space:]]+"
+        row=$(grep -E "$rule_pattern" <<< "$status") || { warn 'Такой строки UFW нет.'; return 1; }
+        local port_pattern="${rule_pattern}([0-9]+)/(tcp|udp)[[:space:]]+(\(v6\)[[:space:]]+)?(ALLOW|DENY|REJECT|LIMIT)[[:space:]]+IN[[:space:]]"
+        [[ $row =~ $port_pattern ]] || { warn 'Выберите входящее правило с одним портом TCP/UDP. Маршрутные и составные правила защищены.'; return 1; }
+        port=${BASH_REMATCH[1]}; proto=${BASH_REMATCH[2]}
+    elif [[ $mode != 3 && $selected == */* ]]; then
+        port=${selected%/*}; proto=${selected##*/}
+    else
+        warn 'Введите номер существующей строки UFW.'; return 1
+    fi
+    port_ok "$port" && [[ $proto == tcp || $proto == udp ]] || return 1
+    firewall_port_clear "$port" "$proto" || return 1
+    if [[ $mode == 3 ]]; then
+        printf 'Удалить только эту строку UFW?\n  %s\n' "$row"
+        yes || return 0
+        snapshot=$(ufw status numbered) || return 1
+        [[ $(grep -E "$rule_pattern" <<< "$snapshot") == "$row" ]] || {
+            warn 'Список UFW изменился. Выберите правило заново.'; return 1; }
+        ufw --force delete "$selected" && ufw status numbered
+        return
+    fi
+    marker="leo-firewall-$port-$proto"
     if [[ $mode == 1 ]]; then
         echo "Добавить разрешение для всех источников на $port/$proto в конец списка UFW?"
-    elif [[ $mode == 2 ]]; then
-        echo "Блокировать новые входящие подключения со всех адресов на $port/$proto первым правилом UFW?"
     else
-        echo "Снять правила раздела «Фаервол» для $port/$proto и вернуть действие остальных правил?"
+        echo "Блокировать новые входящие подключения со всех адресов на $port/$proto первым правилом UFW?"
+
     fi
     yes || return 0
     snapshot=$(ufw status numbered) || return 1
     ids=$(awk -v tag="$marker" '$NF==tag && /^\[/ {x=$0;sub(/^\[[ ]*/,"",x);sub(/\].*/,"",x);print x}' <<< "$snapshot" | sort -rn)
-    if [[ $mode == 3 ]]; then
-        if [[ -z $ids ]]; then echo 'Для этого порта нет правил раздела «Фаервол».'; return 0; fi
-        for id in $ids; do
-            snapshot=$(ufw status numbered) || return 1
-            grep -Eq "^\\[[ ]*$id\\].*# $marker$" <<< "$snapshot" || { warn 'Список правил изменился.'; return 1; }
-            ufw --force delete "$id" || return 1
-        done
-    elif [[ -n $ids ]]; then
+    if [[ -n $ids ]]; then
         warn 'Для этого порта уже есть правило LEO. Сначала снимите его действием 3.'; return 1
     else
         # UFW can replace the comment of an equivalent rule. Preserve its ownership.
@@ -862,7 +877,7 @@ HELP
         12) heading '12 · Фаервол и порты'
             echo 'Показывает слушающие процессы, публикации Docker, пробросы и действующие правила UFW.'
             echo 'Разрешение добавляется в конец, блокировка — в начало. Оба действия касаются входящего трафика.'
-            echo 'Снятие удаляет только правила этого раздела. SSH и обнаруженные пробросы защищены.' ;;
+            echo 'Для снятия выберите номер отдельной строки UFW, включая ранее созданные входящие правила. SSH и обнаруженные пробросы защищены.' ;;
     esac
 }
 check_version() {
