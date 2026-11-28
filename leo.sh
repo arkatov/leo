@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.4.0
+readonly LEO_VERSION=1.5.0
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -409,6 +409,123 @@ ssh_history() (
         if command -v less >/dev/null; then LESSSECURE=1 less -FX "$report"; else cat "$report"; fi
     fi
 )
+# Return success only when the NAT snapshot rules out a dependency.
+nat_port_clear() {
+    python3 -c '
+import re, sys
+port, proto = int(sys.argv[1]), sys.argv[2]
+for line in sys.stdin:
+    if not re.search(r"\b(DNAT|REDIRECT|dnat|redirect)\b", line):
+        continue
+    protocols = set(re.findall(r"\b(tcp|udp)\b", line))
+    if protocols and proto not in protocols:
+        continue
+    # A set, map or computed port needs inspection of its full definition.
+    line = re.sub(r"! -i \S+|iifname != \"[^\"]+\"", "", line)
+    if any(x in line for x in ("@", "{", " map ", " vmap ", "!")):
+        sys.exit(1)
+    match = re.search(r"(?:--dports?|\bdport)\s+(\d+(?:[:-]\d+)?(?:,\d+(?:[:-]\d+)?)*)\b", line)
+    if not match:
+        sys.exit(1)
+    numbers = match[1].split(",")
+    target = re.search(r"(?:--to-destination|dnat to)\s+[^\s]+:(\d+(?:-\d+)?)\b", line)
+    if target:
+        numbers.append(target[1])
+    for item in numbers:
+        bounds = list(map(int,re.split("[:-]",item)))
+        if bounds[0] <= port <= bounds[-1]:
+            sys.exit(1)
+' "$1" "$2"
+}
+firewall_port_clear() {
+    local port=$1 proto=$2 sockets rules tool sshcfg connection=${SSH_CONNECTION:-}
+    if [[ -e $dir/$port-$proto.conf || -e $dir/$port-$proto.json ]]; then
+        warn 'Этот порт принадлежит пробросу LEO. Для управления используйте пункты 2 и 3.'; return 1
+    fi
+    sockets=$(ss -Hlnp"${proto:0:1}" "sport = :$port") || return 1
+    if [[ $proto == tcp ]]; then
+        sshcfg=$(/usr/sbin/sshd -T 2>/dev/null) || {
+            [[ ! -x /usr/sbin/sshd ]] || { warn 'Не удалось проверить конфигурацию SSH.'; return 1; }
+        }
+        if [[ $port == "${connection##* }" || $sockets == *'"sshd"'* ]] ||
+            grep -Fxq "port $port" <<< "$sshcfg"; then
+            warn 'Это порт SSH. Правила доступа к нему защищены.'; return 1
+        fi
+    fi
+    if [[ $sockets == *'"docker-proxy"'* || $sockets == *'"rinetd"'* || $sockets == *'"rootlesskit"'* ]]; then
+        warn 'Порт занят сетевым прокси. Проверьте его публикацию или проброс.'; return 1
+    fi
+    for tool in iptables ip6tables nft; do
+        command -v "$tool" >/dev/null || continue
+        if [[ $tool == nft ]]; then
+            rules=$(nft -n list ruleset 2> >(sed '/managed by iptables-nft, do not touch!/d' >&2)) || return 1
+        else
+            rules=$("$tool" -t nat -S) || return 1
+        fi
+        if ! nat_port_clear "$port" "$proto" <<< "$rules"; then
+            warn "Обнаружен связанный или неоднозначный проброс в $tool. Правила UFW сохранены."; return 1
+        fi
+    done
+}
+firewall_menu() {
+    heading 'Порты · адрес, процесс и PID'
+    ss -H -lntup | awk '{printf "  %-3s  %-28s %s\n",toupper($1),$5,($7==""?"—":$7)}' || return 1
+    if command -v docker >/dev/null; then
+        heading 'Docker · контейнер и порты'
+        timeout 5 docker --host unix:///var/run/docker.sock ps --format '  {{.Names}}  {{.Ports}}' || warn 'Docker недоступен.'
+    fi
+    list_managed_ports
+    if command -v iptables >/dev/null; then show_iptables || return 1; fi
+    heading 'UFW · входящие соединения и пересылка'
+    command -v ufw >/dev/null || { echo 'UFW не установлен.'; return 0; }
+    local status mode port proto snapshot ids id marker
+    status=$(ufw status numbered) || return 1
+    printf '%s\n' "$status"
+    [[ $status == 'Status: active'* ]] || { echo 'UFW выключен.'; return 0; }
+    ask '1 — разрешить, 2 — блокировать, 3 — снять правило LEO, Enter — назад:' mode
+    case $mode in '') return 0;; 1|2|3) ;; *) return 1;; esac
+    ask 'Порт и протокол (например 80/tcp):' port
+    proto=${port##*/}; port=${port%/*}
+    port_ok "$port" && [[ $proto == tcp || $proto == udp ]] || return 1
+    marker="leo-firewall-$port-$proto"
+    if [[ $mode != 3 ]] || grep -E "ALLOW.*# $marker$" <<< "$status" >/dev/null; then
+        firewall_port_clear "$port" "$proto" || return 1
+    fi
+    if [[ $mode == 1 ]]; then
+        echo "Добавить разрешение для всех источников на $port/$proto в конец списка UFW?"
+    elif [[ $mode == 2 ]]; then
+        echo "Блокировать новые входящие подключения со всех адресов на $port/$proto первым правилом UFW?"
+    else
+        echo "Снять правила раздела «Фаервол» для $port/$proto и вернуть действие остальных правил?"
+    fi
+    yes || return 0
+    snapshot=$(ufw status numbered) || return 1
+    ids=$(awk -v tag="$marker" '$NF==tag && /^\[/ {x=$0;sub(/^\[[ ]*/,"",x);sub(/\].*/,"",x);print x}' <<< "$snapshot" | sort -rn)
+    if [[ $mode == 3 ]]; then
+        if [[ -z $ids ]]; then echo 'Для этого порта нет правил раздела «Фаервол».'; return 0; fi
+        for id in $ids; do
+            snapshot=$(ufw status numbered) || return 1
+            grep -Eq "^\\[[ ]*$id\\].*# $marker$" <<< "$snapshot" || { warn 'Список правил изменился.'; return 1; }
+            ufw --force delete "$id" || return 1
+        done
+    elif [[ -n $ids ]]; then
+        warn 'Для этого порта уже есть правило LEO. Сначала снимите его действием 3.'; return 1
+    else
+        # UFW can replace the comment of an equivalent rule. Preserve its ownership.
+        local action=ALLOW
+        [[ $mode == 1 ]] || action=DENY
+        if awk -v p="$port/$proto" -v a="$action" '
+            {sub(/^\[[ ]*[0-9]+\][ ]*/,""); gsub(/ \(v6\)/,"")}
+            $1==p && $2==a && ($3=="IN" ? $4 : $3)=="Anywhere"{found=1}
+            END{exit !found}' <<< "$snapshot"; then
+            echo 'Такое правило уже существует. Действие определяет порядок правил UFW.'; return 0
+        fi
+        if [[ $mode == 1 ]]; then ufw allow "$port/$proto" comment "$marker" || return 1
+        else ufw insert 1 deny "$port/$proto" comment "$marker" || return 1; fi
+    fi
+    ufw status numbered
+}
+
 server_name() { hostname -f 2>/dev/null || hostname; }
 swap_status() {
     heading 'Swap · подкачка'
@@ -742,6 +859,10 @@ HELP
         11) heading '11 · Пользователи и SSH'
             echo 'Список учётных записей с оболочкой, эффективные параметры SSH и отпечатки ключей выбранного пользователя.'
             echo 'Смена режима действует на сервер. Проверьте вход во второй сессии и подтвердите сохранение.' ;;
+        12) heading '12 · Фаервол и порты'
+            echo 'Показывает слушающие процессы, публикации Docker, пробросы и действующие правила UFW.'
+            echo 'Разрешение добавляется в конец, блокировка — в начало. Оба действия касаются входящего трафика.'
+            echo 'Снятие удаляет только правила этого раздела. SSH и обнаруженные пробросы защищены.' ;;
     esac
 }
 check_version() {
@@ -773,13 +894,13 @@ main() {
         heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(server_name)"
         printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
-            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' ' 11  Пользователи и доступ по SSH' '  0  Выход'
+            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' ' 11  Пользователи и доступ по SSH' ' 12  Фаервол и порты' '  0  Выход'
         echo '  Справка: номер и ?, например 1? или 6?'
         ask 'Выберите действие' choice
         case $choice in
-            [0-9]\?|1[01]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
+            [0-9]\?|1[012]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
-            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 11) ssh_access;; 0|q) return 0;;
+            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 11) ssh_access;; 12) firewall_menu;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
