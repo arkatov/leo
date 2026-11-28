@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.2.0
+readonly LEO_VERSION=1.3.0
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -409,9 +409,61 @@ ssh_history() (
         if command -v less >/dev/null; then LESSSECURE=1 less -FX "$report"; else cat "$report"; fi
     fi
 )
+server_name() { hostname -f 2>/dev/null || hostname; }
+swap_status() {
+    heading 'Swap · подкачка'
+    awk '/^SwapTotal:/ {total=$2} /^SwapFree:/ {free=$2}
+         END {if(total) printf "  %.0f / %.0f МиБ занято  ·  %.0f МиБ свободно\n",(total-free)/1024,total/1024,free/1024;
+              else print "  Подкачка выключена."}' /proc/meminfo
+    swapon --show=NAME,TYPE,SIZE,USED,PRIO
+}
+swap_menu() (
+    swap_status || return 1
+    local dir=/var/lib/leo path=/var/lib/leo/swapfile service=var-lib-leo-swapfile.swap
+    local unit="/etc/systemd/system/$service" size avail fs tmp
+    if [[ -f $unit ]]; then
+        if systemctl is-active --quiet "$service" && systemctl is-enabled --quiet "$service"; then
+            echo '  Swap LEO активен, автозапуск включён.'; return 0
+        fi
+        echo 'Включить существующий swap-файл LEO и его автозапуск?'
+    else
+        [[ ! -e $path && ! -L $path ]] || { warn "Путь $path уже занят."; return 1; }
+        ask 'Размер нового swap-файла в ГиБ (целое число, Enter — назад):' size
+        [[ -n $size ]] || return 0
+        [[ $size =~ ^[1-9][0-9]{0,3}$ ]] || { warn 'Введите целое число от 1 до 9999.'; return 1; }
+        local parent=/var/lib
+        [[ ! -d $dir ]] || parent=$dir
+        avail=$(df -B1 --output=avail "$parent" | awk 'NR==2{print $1}') || return 1
+        (( avail >= (size+1)*1073741824 )) || { warn 'После создания должен остаться хотя бы 1 ГиБ свободного места.'; return 1; }
+        echo "Создать $path ($size ГиБ), включить подкачку и её автозапуск?"
+    fi
+    yes || return 0
+    if [[ ! -f $unit ]]; then
+        install -d "$dir" || return 1
+        tmp=$(mktemp -d "$dir/.swap.XXXXXXXX") || return 1
+        trap 'rm -f "$tmp/file" "$tmp/unit"; rmdir "$tmp"' EXIT
+        fs=$(findmnt -n -o FSTYPE -T "$dir") || return 1
+        if [[ $fs == btrfs ]]; then
+            btrfs filesystem mkswapfile --size "${size}G" "$tmp/file" || return 1
+        else
+            (umask 077; dd if=/dev/zero of="$tmp/file" bs=1M count="$((size*1024))" status=progress) &&
+                mkswap "$tmp/file" || return 1
+        fi
+        chmod 600 "$tmp/file" && ln "$tmp/file" "$path" && rm "$tmp/file" || return 1
+        printf '[Unit]\nDescription=LEO swap\n[Swap]\nWhat=%s\n[Install]\nWantedBy=swap.target\n' "$path" > "$tmp/unit" &&
+            install -m 644 "$tmp/unit" "$unit" || { rm -f "$path"; return 1; }
+    fi
+    systemctl daemon-reload && systemctl start "$service" || {
+        if [[ -n ${tmp:-} ]] && ! swapon --noheadings --show=NAME | grep -Fx "$path" >/dev/null; then
+            rm -f "$unit" "$path"; systemctl daemon-reload
+        fi
+        return 1
+    }
+    systemctl enable "$service" && swap_status
+)
 server_dashboard() {
     local dns containers services packages virt choice_dashboard
-    heading "$(hostname)  ·  ${PRETTY_NAME:-Ubuntu}"
+    heading "$(server_name)  ·  ${PRETTY_NAME:-Ubuntu}"
     printf '  %s  ·  %s  ·  %s\n' "$(uname -r)" "$(uname -m)" "$(date '+%F %R %Z')"
     virt=$(systemd-detect-virt 2>/dev/null)
     printf '  Среда: %s  ·  Доступно CPU: %s\n' "${virt:-неизвестно}" "$(nproc)"
@@ -422,6 +474,7 @@ server_dashboard() {
          END {if(total) printf "  RAM       %.1f / %.1f ГиБ занято  ·  %.1f ГиБ доступно\n",(total-avail)/1048576,total/1048576,avail/1048576}' /proc/meminfo
     df -h --output=target,used,size,avail,pcent -x tmpfs -x devtmpfs -x squashfs |
         awk 'NR>1 {printf "  %-8s  %s / %s занято (%s)  ·  %s свободно\n",$1,$2,$3,$5,$4}'
+    swap_status
     heading 'Сеть и DNS'
     ip -brief address show scope global | awk '{$2=""; print "  "$0}'
     ip -4 route show default | sed 's/^/  IPv4  /'
@@ -543,6 +596,10 @@ HELP
                 'Для локального Docker показаны имена, образы и состояния всех контейнеров.' \
                 'Введите P для просмотра пакетов dpkg с версиями. В less клавиша / ищет, q закрывает список.'
             ;;
+        10) heading '10 · Swap'
+            printf '%s\n' 'Показывает общий объём подкачки, использование и активные файлы или разделы.' \
+                'Можно добавить отдельный swap-файл LEO в /var/lib/leo. Размер задаётся в ГиБ.' \
+                'После подтверждения LEO выделяет место, включает подкачку и автозапуск через systemd.' ;;
     esac
 }
 check_version() {
@@ -571,16 +628,16 @@ main() {
     check_version
     local choice
     while true; do
-        heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(hostname -s)"
+        heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(server_name)"
         printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
-            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' '  0  Выход'
+            '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' '  0  Выход'
         echo '  Справка: номер и ?, например 1? или 6?'
         ask 'Выберите действие' choice
         case $choice in
-            [0-9]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
+            [0-9]\?|10\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
-            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 0|q) return 0;;
+            5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
