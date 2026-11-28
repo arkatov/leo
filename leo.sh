@@ -47,17 +47,36 @@ WantedBy=multi-user.target
 UNIT
     systemctl daemon-reload
 }
-list_ports() {
+list_managed_ports() {
     local file id service state
     heading 'Пробросы LEO'
     local files=("$dir"/*.conf)
-    if [[ ! -e ${files[0]} ]]; then echo 'Правил пока нет.'; return; fi
+    if [[ ! -e ${files[0]} ]]; then echo 'В LEO нет сохранённых правил.'; return; fi
     for file in "${files[@]}"; do
         id=${file##*/}; id=${id%.conf}; service="leo-port@$id"
         state=$(systemctl is-active "$service")
         printf '  %-12s %-10s ' "$id" "$state"
         awk '$1=="0.0.0.0"{printf ":%s → %s:%s\n",$2,$3,$4}' "$file"
     done
+}
+list_ports() {
+    list_managed_ports
+    heading 'Системные пробросы IPv4 · iptables DNAT'
+    command -v iptables >/dev/null || { warn 'iptables недоступен.'; return 1; }
+    iptables -t nat -S | awk '
+        $1 == "-A" && / -j DNAT / {
+            addr="*"; port="*"; proto="all"; dest=""
+            for (i=3; i<NF; i++) {
+                if ($i=="-d") addr=$(i+1)
+                if ($i=="-p") proto=$(i+1)
+                if ($i=="--dport" || $i=="--dports") port=$(i+1)
+                if ($i=="--to-destination") dest=$(i+1)
+            }
+            sub(/\/32$/, "", addr)
+            printf "  %-10s %-4s %s:%s → %s\n", $2, proto, addr, port, dest
+            found++
+        }
+        END { if (!found) print "  В таблице NAT нет правил DNAT." }'
 }
 ufw_active() { command -v ufw >/dev/null && ufw status | grep -Fx 'Status: active' >/dev/null; }
 remove_one() {
@@ -107,7 +126,7 @@ add_ports() (
 )
 delete_port() {
     local id
-    list_ports
+    list_managed_ports
     ask 'ID для удаления (например 8443-tcp):' id
     [[ $id =~ ^([0-9]+)-(tcp|udp)$ && -f $dir/$id.conf ]] || { warn 'Нет такого правила.'; return 1; }
     yes || return 0
