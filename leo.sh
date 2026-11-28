@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.7.5
+readonly LEO_VERSION=1.7.6
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
-action_color='' title_color='' green='' yellow='' reset=''
+action_color='' title_color='' white='' green='' yellow='' reset=''
 if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
-    action_color=$'\033[1;96m' title_color=$'\033[1;92m' green=$'\033[1;32m' yellow=$'\033[1;33m' reset=$'\033[0m'
+    action_color=$'\033[1;96m' title_color=$'\033[1;92m' white=$'\033[1;97m' green=$'\033[1;32m' yellow=$'\033[1;33m' reset=$'\033[0m'
 fi
 heading() { printf '\n%s◆ %s%s\n' "$title_color" "$1" "$reset"; }
 warn() { printf '%s%s%s\n' "$yellow" "$*" "$reset" >&2; }
@@ -21,7 +21,7 @@ ask_action() {
 action_rows() {
     local item
     for item in "$@"; do
-        printf '  %s%2s%s  %s\n' "$yellow" "${item%%  *}" "$reset" "${item#*  }"
+        printf '  %s%2s%s  %s\n' "$white" "${item%%  *}" "$reset" "${item#*  }"
     done
 }
 yes() {
@@ -417,7 +417,7 @@ ports_menu() {
                 target=$(awk '$1=="0.0.0.0"{split($4,p,"/"); print $3 ":" p[1]}' "$file") || return 1
             fi
             ids+=("$id"); labels+=("${id%-*}/${id##*-} → $target")
-            printf '  %s[%d]%s  %s\n' "$yellow" "${#ids[@]}" "$reset" "${labels[${#labels[@]}-1]}"
+            printf '  %s[%d]%s  %s\n' "$white" "${#ids[@]}" "$reset" "${labels[${#labels[@]}-1]}"
         done
         (( ${#ids[@]} )) || echo '  Управляемых пробросов нет.'
         action_rows '1  Добавить проброс' '2  Удалить по номеру' '3  Все правила и соединения'
@@ -1066,7 +1066,7 @@ main() {
         menu_section 'Сеть' ' 4  Проброс портов' ' 5  Фаервол и соединения' ' 6  DNS и шифрование'
         menu_section 'Доступ и безопасность' ' 7  Пользователи и настройки SSH' ' 8  История входов SSH' ' 9  Автообновления безопасности'
         menu_section 'Обслуживание' '10  Лимиты журналов'
-        printf '\n  %s 0 или q%s  Выход     ·     Справка: номер и ?, например 1?\n' "$yellow" "$reset"
+        printf '\n  %s 0 или q%s  Выход     ·     Справка: номер и ?, например 1?\n' "$white" "$reset"
         ask_action choice || return 0
         case $choice in
             [0-9]\?|10\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
