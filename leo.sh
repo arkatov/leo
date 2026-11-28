@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.7.2
+readonly LEO_VERSION=1.7.3
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -452,16 +452,14 @@ Unattended-Upgrade::Allowed-Origins {
 APT
     systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
 }
-disk() {
+clean_disk() {
     heading 'Диски · всего / занято / свободно'
     df -h -x tmpfs -x devtmpfs -x squashfs || return 1
-    heading 'Журналы и кэш APT'
+    heading 'Что можно очистить'
+    echo 'Кэш APT и архивы журнала systemd. Для сравнения показан полный размер /var/log.'
     journalctl --disk-usage && du -sh /var/log /var/cache/apt/archives || return 1
     heading 'Пакеты для автоудаления, включая устаревшие ядра'
-    apt-get -s autoremove
-}
-clean_disk() {
-    disk || return 1
+    apt-get -s autoremove || return 1
     echo 'Очистить кэш скачанных пакетов и сократить архив журнала до 64 МБ?'
     yes || return 0
     apt-get clean && journalctl --rotate --vacuum-size=64M || return 1
@@ -971,7 +969,7 @@ HELP
 Показывает общий, занятый и свободный объём по файловым системам, размер журнала systemd,
 каталога /var/log и кэша APT. Размер журнала на диске может входить в размер /var/log.
 Затем LEO запускает симуляцию apt-get autoremove. Вы увидите зависимости и старые ядра,
-которые APT считает ненужными. Этот пункт только читает данные. Для очистки выберите 10.
+которые APT считает ненужными. После обзора нажмите y для очистки кэша и архивов или n для выхода. Удаление пакетов подтверждается отдельно.
 HELP
             ;;
         10) heading '10 · Очистить диск'
@@ -1066,7 +1064,7 @@ main() {
         ask 'Выберите действие' choice
         case $choice in
             [0-9]\?|1[01]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
-            1) server_dashboard;; 2) disk;; 3) swap_menu;;
+            1) server_dashboard;; 2) clean_disk;; 3) swap_menu;;
             4) ports_menu;; 5) firewall_menu;; 6) dns_menu;;
             7) ssh_access;; 8) ssh_history;; 9) updates;;
             10) clean_disk;; 11) limit_logs;; 0|q) return 0;;
