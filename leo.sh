@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.3.2
+readonly LEO_VERSION=1.3.3
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -646,7 +646,8 @@ check_version() {
     local latest
     printf 'LEO %s · проверяю версию…\n' "$LEO_VERSION"
     latest=$(curl -fsS --connect-timeout 3 --max-time 8 \
-        "https://raw.githubusercontent.com/arkatov/leo/main/leo.sh?check=$(date +%s)-$RANDOM" |
+        -H 'Accept: application/vnd.github.raw+json' \
+        "https://api.github.com/repos/arkatov/leo/contents/leo.sh?ref=main&t=$(date +%s)-$RANDOM" |
         sed -nE 's/^readonly LEO_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$/\1/p') || latest=''
     if [[ ! $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         warn "Версию на GitHub проверить не удалось. Запущена $LEO_VERSION."
@@ -655,7 +656,7 @@ check_version() {
     else
         warn "Версия на GitHub: $latest. Запущена: $LEO_VERSION."
         echo 'Для обновления выйдите из меню и выполните:'
-        echo 'curl -fsSL "https://raw.githubusercontent.com/arkatov/leo/main/leo.sh?t=$(date +%s)" | sudo bash'
+        echo 'curl -fsSL -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/arkatov/leo/contents/leo.sh?ref=main&t=$(date +%s)" | sudo bash'
     fi
 }
 main() {
