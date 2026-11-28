@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.6.0
+readonly LEO_VERSION=1.6.1
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -583,14 +583,15 @@ dns_menu() (
     heading 'DNS · системный резолвер'
     local service=systemd-resolved.service folder=/etc/systemd/resolved.conf.d
     local file="$folder/99-leo-dot.conf" marker='# Managed by LEO: Google DoT'
-    local mode tmp global
+    local servers="8.8.8.8#dns.google 8.8.4.4#dns.google 1.1.1.1#one.one.one.one 1.0.0.1#one.one.one.one"
+    local endpoint mode tmp global
     if ! command -v resolvectl >/dev/null || ! systemctl is-active --quiet "$service"; then
         warn 'systemd-resolved недоступен. Текущие DNS-серверы:'
         awk '$1=="nameserver"{print "  "$2}' /etc/resolv.conf
         return
     fi
     resolvectl --no-pager status || return 1
-    printf '\n  1  Включить Google DNS over TLS\n  2  Убрать настройку LEO\n'
+    printf '\n  1  Включить DoT · Google + резерв Cloudflare\n  2  Убрать настройку LEO\n'
     ask 'Выберите действие (Enter — назад):' mode
     case $mode in '') return 0;; 1|2) ;; *) return 1;; esac
     if [[ -L $file || ( -e $file && ! -f $file ) ]] ||
@@ -603,6 +604,7 @@ dns_menu() (
             warn 'В /etc/resolv.conf используется другой DNS. Сначала настройте системный stub systemd-resolved.'; return 1
         fi
         echo 'Основной DNS: 8.8.8.8 и 8.8.4.4, TLS с проверкой dns.google, исходящий TCP 853.'
+        echo 'Резерв Cloudflare: 1.1.1.1 и 1.0.0.1, TLS с проверкой one.one.one.one.'
         echo 'Домены VPN и DNS с отдельной маршрутизацией могут использовать настройки интерфейса.'
     else
         [[ -f $file ]] || { echo 'Настройка LEO отсутствует.'; return 0; }
@@ -624,7 +626,7 @@ dns_menu() (
     trap 'exit 1' INT TERM HUP
     if [[ -f $file ]]; then cp -p "$file" "$tmp/previous" || return 1; fi
     if [[ $mode == 1 ]]; then
-        printf '%s\n' "$marker" '[Resolve]' 'DNS=' 'DNS=8.8.8.8#dns.google 8.8.4.4#dns.google' \
+        printf '%s\n' "$marker" '[Resolve]' 'DNS=' "DNS=$servers" \
             'FallbackDNS=' 'Domains=~.' 'DNSOverTLS=yes' > "$tmp/new" || return 1
         chmod 644 "$tmp/new" || return 1
         changed=1
@@ -636,8 +638,11 @@ dns_menu() (
     systemctl restart "$service" || return 1
     if [[ $mode == 1 ]]; then
         global=$(resolvectl --no-pager status | awk '/^Link [0-9]+/{links=1} !links') || return 1
-        [[ $global == *'+DNSOverTLS'* && $global == *'8.8.8.8#dns.google'* && $global == *'~.'* ]] ||
+        [[ $global == *'+DNSOverTLS'* && $global == *'~.'* ]] ||
             { warn 'Активные глобальные настройки отличаются от выбранных.'; return 1; }
+        for endpoint in $servers; do
+            [[ $global == *"$endpoint"* ]] || { warn "DNS-сервер $endpoint отсутствует."; return 1; }
+        done
     fi
     timeout 12 resolvectl --cache=no --protocol=dns query example.org || return 1
     changed=0
@@ -982,7 +987,7 @@ HELP
             echo 'Разрешение добавляется в конец, блокировка — в начало. Оба действия касаются входящего трафика.'
             echo 'Для снятия выберите номер отдельной строки UFW, включая ранее созданные входящие правила. SSH и обнаруженные пробросы защищены.' ;;
         13) heading '13 · DNS и шифрование'
-            echo 'Показывает DNS и домены маршрутизации для каждого интерфейса. Google DoT использует исходящий TCP 853.'
+            echo 'Показывает DNS и домены маршрутизации для каждого интерфейса. Google и резерв Cloudflare используют исходящий TCP 853.'
             echo 'LEO сохраняет глобальную настройку systemd-resolved, проверяет запрос без кэша и при ошибке возвращает прежнюю конфигурацию.'
             echo 'Действие 2 удаляет только файл LEO. VPN и отдельные домены могут применять свои параметры DNS.' ;;
     esac
