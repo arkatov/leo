@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.3.0
+readonly LEO_VERSION=1.3.1
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -417,6 +417,33 @@ swap_status() {
               else print "  Подкачка выключена."}' /proc/meminfo
     swapon --show=NAME,TYPE,SIZE,USED,PRIO
 }
+swap_recommendation() {
+    # Server baseline in GiB. Deduct active swap and reserve 1 GiB on disk.
+    awk -v avail="$1" '
+        /^MemTotal:/ {ram=$2/1048576}
+        /^SwapTotal:/ {swap=$2/1048576}
+        END {
+            target=(ram<=2 ? 2 : (ram<=8 ? 4 : 8))
+            need=target-swap
+            size=int(need+0.99)
+            capacity=int(avail/1073741824)-1
+            if(size<=0) print 0
+            else if(capacity<1) print -1
+            else print (size<capacity ? size : capacity)
+        }' /proc/meminfo
+}
+swap_space() {
+    local parent=/var/lib/leo
+    [[ -d $parent ]] || parent=/var/lib
+    df -B1 --output=avail "$parent" | awk 'NR==2{print $1}'
+}
+swap_advice() {
+    case $1 in
+        -1) echo '  Для нового файла мало места: нужен запас 1 ГиБ после создания.';;
+        0) echo '  Текущая подкачка покрывает базовый ориентир для этой RAM.';;
+        *) printf '  Рекомендуемый дополнительный swap-файл: %s ГиБ.\n' "$1";;
+    esac
+}
 swap_menu() (
     swap_status || return 1
     local dir=/var/lib/leo path=/var/lib/leo/swapfile service=var-lib-leo-swapfile.swap
@@ -428,12 +455,19 @@ swap_menu() (
         echo 'Включить существующий swap-файл LEO и его автозапуск?'
     else
         [[ ! -e $path && ! -L $path ]] || { warn "Путь $path уже занят."; return 1; }
-        ask 'Размер нового swap-файла в ГиБ (целое число, Enter — назад):' size
-        [[ -n $size ]] || return 0
+        local recommended
+        avail=$(swap_space) || return 1
+        recommended=$(swap_recommendation "$avail") || return 1
+        swap_advice "$recommended"
+        [[ $recommended != -1 ]] || return 0
+        if (( recommended > 0 )); then
+            ask "Размер в ГиБ [Enter — $recommended, 0 — назад]:" size
+            size=${size:-$recommended}
+        else
+            ask 'Дополнительный размер в ГиБ (Enter — назад):' size
+        fi
+        [[ -n $size && $size != 0 ]] || return 0
         [[ $size =~ ^[1-9][0-9]{0,3}$ ]] || { warn 'Введите целое число от 1 до 9999.'; return 1; }
-        local parent=/var/lib
-        [[ ! -d $dir ]] || parent=$dir
-        avail=$(df -B1 --output=avail "$parent" | awk 'NR==2{print $1}') || return 1
         (( avail >= (size+1)*1073741824 )) || { warn 'После создания должен остаться хотя бы 1 ГиБ свободного места.'; return 1; }
         echo "Создать $path ($size ГиБ), включить подкачку и её автозапуск?"
     fi
@@ -475,6 +509,10 @@ server_dashboard() {
     df -h --output=target,used,size,avail,pcent -x tmpfs -x devtmpfs -x squashfs |
         awk 'NR>1 {printf "  %-8s  %s / %s занято (%s)  ·  %s свободно\n",$1,$2,$3,$5,$4}'
     swap_status
+    local available_bytes suggestion
+    if available_bytes=$(swap_space) && suggestion=$(swap_recommendation "$available_bytes"); then
+        swap_advice "$suggestion"
+    fi
     heading 'Сеть и DNS'
     ip -brief address show scope global | awk '{$2=""; print "  "$0}'
     ip -4 route show default | sed 's/^/  IPv4  /'
@@ -598,7 +636,9 @@ HELP
             ;;
         10) heading '10 · Swap'
             printf '%s\n' 'Показывает общий объём подкачки, использование и активные файлы или разделы.' \
-                'Можно добавить отдельный swap-файл LEO в /var/lib/leo. Размер задаётся в ГиБ.' \
+                'Можно добавить отдельный swap-файл LEO в /var/lib/leo. Enter принимает рекомендованный размер в ГиБ.' \
+                'Базовая цель по RAM: до 2 ГиБ — 2 ГиБ swap, до 8 — 4 ГиБ, выше — 8 ГиБ.' \
+                'LEO вычитает активную подкачку и оставляет минимум 1 ГиБ свободного места.' \
                 'После подтверждения LEO выделяет место, включает подкачку и автозапуск через systemd.' ;;
     esac
 }
