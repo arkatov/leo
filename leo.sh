@@ -189,37 +189,52 @@ offer_ufw() {
     ufw "${rule[@]}"
 
 }
-adopt_port() {
-    command -v python3 >/dev/null || { warn "Для переноса требуется python3."; return 1; }
-    local selected row id config proto port target iface service
-    local -a rows=()
-    while IFS= read -r row; do rows+=("$row"); done < <(
-        iptables -t nat -S PREROUTING | python3 -c '
-import json, shlex, sys
+sync_ports() {
+    command -v iptables >/dev/null || return 0
+    local rows proto port target iface config service id
+    rows=$(iptables -t nat -S PREROUTING | python3 -c '
+import collections, ipaddress, json, shlex, sys
+groups = collections.defaultdict(list)
 for line in sys.stdin:
     a = shlex.split(line)
     def val(k): return a[a.index(k)+1] if k in a else ""
-    if val("-j") != "DNAT" or val("-p") not in ("tcp","udp") or not val("--dport").isdigit(): continue
-    if any(x.startswith("leo:") for x in a): continue
-    target = val("--to-destination")
-    if target.count(":") != 1: continue
-    print(val("-p"), val("--dport"), target, val("-i") or "*", json.dumps(a), sep="|")')
-    (( ${#rows[@]} )) || { echo 'Нет доступных для переноса правил PREROUTING с одним TCP/UDP-портом.'; return 0; }
-    heading 'Доступны для переноса'
-    local n=0
-    for row in "${rows[@]}"; do
-        IFS='|' read -r proto port target iface config <<< "$row"
-        printf '  %s[%d]%s  %-9s → %-21s  %s\n' "$green" "$((++n))" "$reset" "$port/$proto" "$target" "$iface"
-    done
-    ask 'Номер проброса для переноса в LEO (Enter — назад):' selected
-    [[ -n $selected ]] || return 0
-    [[ $selected =~ ^[1-9][0-9]{0,4}$ ]] && (( selected <= n )) || return 1
-    IFS='|' read -r proto port target iface config <<< "${rows[selected-1]}"
-    ip_ok "${target%:*}" && port_ok "${target##*:}" && port_ok "$port" || return 1
-    id="$port-$proto"; service="leo-nat@$id.service"
-    [[ ! -e $dir/$id.conf && ! -e $dir/$id.json ]] || { warn 'В LEO уже есть правило с таким ID.'; return 1; }
-    echo "Перенести $port/$proto → $target в LEO и включить автозапуск?"
-    yes || return 0
+    if a[:2] != ["-A","PREROUTING"] or val("-j") != "DNAT": continue
+    proto, port = val("-p"), val("--dport")
+    if proto not in ("tcp","udp") or not port.isdecimal(): continue
+    groups[proto,port].append(a)
+for (proto,port), rules in groups.items():
+    if len(rules)>1:
+        print("Несколько правил для "+port+"/"+proto+" · только просмотр",file=sys.stderr)
+        continue
+    a=rules[0]
+    if val("--comment").startswith("leo:"): continue
+    target=val("--to-destination")
+    try:
+        ip, dest=target.split(":")
+        ipaddress.IPv4Address(ip)
+        if not dest.isdecimal() or not 0<int(dest)<=65535: continue
+    except ValueError: continue
+    print(proto,port,target,val("-i") or "*",json.dumps(a),sep="|")') || return 1
+    [[ -n $rows ]] || return 0
+    prepare_nat || return 1
+    while IFS="|" read -r proto port target iface config; do
+        port_ok "$port" || continue
+        id="$port-$proto"; service="leo-nat@$id.service"
+        if [[ -f $dir/$id.conf ]] || { [[ -f $dir/$id.json ]] && [[ $(cat "$dir/$id.json") != "$config" ]]; }; then
+            warn "$port/$proto: конфликт с конфигурацией LEO · только просмотр"; continue
+        fi
+        local tmp
+        tmp=$(mktemp "$dir/.nat.XXXXXXXX") || return 1
+        printf '%s\n' "$config" > "$tmp" && mv "$tmp" "$dir/$id.json" || return 1
+        systemctl enable "$service" && systemctl restart "$service" || return 1
+        printf 'Под управлением LEO: %s/%s → %s\n' "$port" "$proto" "$target"
+        if [[ ! -f $dir/$id.ufw ]]; then
+            [[ $iface != '*' ]] || iface=''
+            offer_ufw "$id" "$proto" "$port" "${target%:*}" "${target##*:}" "$iface" || return 1
+        fi
+    done <<< "$rows"
+}
+prepare_nat() {
     install -d -m 755 "$dir" /usr/local/lib/leo || return 1
     nat_helper > /usr/local/lib/leo/nat.py || return 1
     cat > /etc/systemd/system/leo-nat@.service <<'UNIT' || return 1
@@ -236,10 +251,7 @@ ExecStart=/usr/bin/python3 /usr/local/lib/leo/nat.py start /etc/leo/ports/%i.jso
 [Install]
 WantedBy=multi-user.target
 UNIT
-    printf '%s\n' "$config" > "$dir/$id.json" || return 1
-    systemctl daemon-reload && systemctl enable --now "$service" && systemctl is-enabled --quiet "$service" || return 1
-    [[ $iface != '*' ]] || iface=''
-    offer_ufw "$id" "$proto" "$port" "${target%:*}" "${target##*:}" "$iface"
+    systemctl daemon-reload
 }
 port_activity() {
     heading 'Локальные порты · соединения сейчас'
@@ -297,7 +309,7 @@ list_ports() {
     if [[ -r /etc/rinetd.conf ]]; then
         awk '/^[[:space:]]*[^#[:space:]]/ && NF>=4 {print "rinetd:",$1,$2,"→",$3,$4}' /etc/rinetd.conf
     fi
-    if command -v iptables >/dev/null; then adopt_port; fi
+    return 0
 }
 remove_ufw() {
     local id=$1 profile="LEO-$1"
@@ -337,9 +349,8 @@ add_ports() (
                     if (proto==p && dport==port) print
                 }') || return 1
             if [[ -n $matches ]]; then
-                warn "Для $port/$p уже есть DNAT. Выберите существующий проброс для переноса."
-                adopt_port
-                return
+                warn "Для $port/$p уже есть DNAT. Он уже отображается в разделе пробросов."
+                return 1
             fi
         fi
         sockets=$(ss -Han"${p:0:1}" "sport = :$port") || return 1
@@ -365,12 +376,44 @@ add_ports() (
     trap - EXIT INT TERM
     for p in "${protocols[@]}"; do offer_ufw "$port-$p" "$p" "$port" || return 1; done
 )
+ports_menu() {
+    local file id target choice selected
+    local -a ids labels
+    while true; do
+        sync_ports || { warn 'Не удалось завершить синхронизацию пробросов.'; return 1; }
+        heading 'Проброс портов'
+        ids=(); labels=()
+        for file in "$dir"/*.conf "$dir"/*.json; do
+            [[ -f $file ]] || continue
+            id=${file##*/}; id=${id%.*}
+            if [[ $file == *.json ]]; then
+                target=$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); print(a[a.index("--to-destination")+1])' "$file") || return 1
+            else
+                target=$(awk '$1=="0.0.0.0"{split($4,p,"/"); print $3 ":" p[1]}' "$file") || return 1
+            fi
+            ids+=("$id"); labels+=("${id%-*}/${id##*-} → $target")
+            printf '  [%d]  %s\n' "${#ids[@]}" "${labels[${#labels[@]}-1]}"
+        done
+        (( ${#ids[@]} )) || echo '  Управляемых пробросов нет.'
+        ask '1 — добавить, 2 — удалить, 3 — все пробросы и соединения, Enter — назад:' choice
+        case $choice in
+            '') return 0;;
+            1) add_ports || warn 'Добавление не завершено.';;
+            2) (( ${#ids[@]} )) || continue
+               ask 'Номер проброса для удаления (Enter — назад):' selected
+               [[ -n $selected ]] || continue
+               if [[ ! $selected =~ ^[1-9][0-9]{0,5}$ ]] || (( selected > ${#ids[@]} )); then
+                   warn 'Выберите номер из списка.'; continue
+               fi
+               echo "Удалить ${labels[selected-1]} и отключить автозапуск?"
+               if yes; then delete_port "${ids[selected-1]}" || return 1; fi;;
+            3) list_ports || return 1;;
+            *) warn 'Введите номер действия.';;
+        esac
+    done
+}
 delete_port() {
-    local id
-    list_managed_ports
-    ask 'ID для удаления (например 8443-tcp):' id
-    [[ $id =~ ^([0-9]+)-(tcp|udp)$ && ( -f $dir/$id.conf || -f $dir/$id.json ) ]] || { warn 'Нет такого правила.'; return 1; }
-    yes || return 0
+    local id=$1
     if [[ -f $dir/$id.json ]]; then
         remove_ufw "$id" && python3 /usr/local/lib/leo/nat.py delete "$dir/$id.json" &&
             systemctl disable --now "leo-nat@$id.service" && rm "$dir/$id.json" || return 1
@@ -479,7 +522,7 @@ for line in sys.stdin:
 firewall_port_clear() {
     local port=$1 proto=$2 sockets rules tool sshcfg connection=${SSH_CONNECTION:-}
     if [[ -e $dir/$port-$proto.conf || -e $dir/$port-$proto.json ]]; then
-        warn 'Этот порт принадлежит пробросу LEO. Для управления используйте пункты 2 и 3.'; return 1
+        warn 'Этот порт принадлежит пробросу LEO. Для управления используйте пункт 1.'; return 1
     fi
     sockets=$(ss -Hlnp"${proto:0:1}" "sport = :$port") || return 1
     if [[ $proto == tcp ]]; then
@@ -895,36 +938,10 @@ menu_help() {
     case $1 in
         0) heading '0 · Выход'
             echo 'Закрывает меню и возвращает в оболочку. То же делает q. Службы и таймеры продолжают работать после выхода из SSH.' ;;
-        1) heading '1 · Пробросить порт'
-            cat <<'HELP'
-Введите входной порт, выберите TCP, UDP или оба протокола и укажите IPv4:порт назначения.
-Например, для 8443/TCP → 192.0.2.10:443 клиент подключается к порту 8443 этого сервера.
-LEO проверяет занятость порта. При совпадении с существующим DNAT предлагает перенос.
-Для нового проброса LEO при необходимости устанавливает rinetd, сохраняет конфигурацию
-в /etc/leo/ports и запускает отдельную службу systemd для каждого протокола.
-Служба слушает все IPv4-интерфейсы и запускается при загрузке. Сервер назначения видит IP посредника.
-При установленном UFW меню отдельно предложит разрешить входящий порт.
-HELP
-            ;;
-        2) heading '2 · Пробросы и перенос в LEO'
-            cat <<'HELP'
-Показывает конфигурации LEO, правила IPv4 DNAT из iptables, DNAT и redirect из nftables
-и записи из /etc/rinetd.conf, если файл существует. Одно правило может быть видно в двух таблицах.
-Для переноса выберите номер кандидата. Чтобы закончить просмотр, нажмите Enter.
-Перенести можно правило DNAT из PREROUTING с одним TCP/UDP-портом и назначением IPv4:порт.
-После подтверждения LEO сохраняет конфигурацию в /etc/leo/ports, помечает правило в iptables
-и включает службу leo-nat@ для восстановления при загрузке. Для UFW предлагает разрешить пересылку.
-HELP
-            ;;
-        3) heading '3 · Удалить проброс'
-            cat <<'HELP'
-Введите ID из списка LEO, например 8443-tcp, и подтвердите удаление.
-LEO удаляет конфигурацию порта, отключает его службу и автозапуск. Для перенесённого
-DNAT также удаляет управляемое правило из iptables. Профиль UFW и созданное LEO
-разрешение для этого ID тоже удаляются. TCP и UDP имеют отдельные ID.
-Если текущая SSH-сессия использует этот проброс, можно потерять доступ.
-HELP
-            ;;
+        1) heading '1 · Проброс портов'
+            echo 'При открытии LEO принимает одиночные правила TCP/UDP DNAT из IPv4 PREROUTING и включает автозапуск.'
+            echo 'Добавление запрашивает входной порт, протокол и адрес назначения. Для удаления выберите номер строки.'
+            echo 'Подробный просмотр показывает соединения и сторонние правила, включая Docker и nftables.' ;;
         4) heading '4 · Автообновления безопасности'
             cat <<'HELP'
 LEO при необходимости устанавливает unattended-upgrades и создаёт файл настроек APT
@@ -1019,14 +1036,14 @@ main() {
     local choice
     while true; do
         heading "LEO $LEO_VERSION  ·  Ubuntu $VERSION_ID  ·  $(server_name)"
-        printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
+        printf '%s\n' '  1  Проброс портов' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
             '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  9  Обзор сервера' ' 10  Swap · просмотр и включение' ' 11  Пользователи и доступ по SSH' ' 12  Фаервол и порты' ' 13  DNS и шифрование (DoT)' '  0  Выход'
         echo '  Справка: номер и ?, например 1? или 6?'
         ask 'Выберите действие' choice
         case $choice in
-            [0-9]\?|1[0-3]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
-            1) add_ports;; 2) list_ports;; 3) delete_port;; 4) updates;;
+            [014-9]\?|1[0-3]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
+            1) ports_menu;; 4) updates;;
             5) disk;; 6) clean_disk;; 7) limit_logs;; 8) ssh_history;; 9) server_dashboard;; 10) swap_menu;; 11) ssh_access;; 12) firewall_menu;; 13) dns_menu;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
