@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.7.4
+readonly LEO_VERSION=1.7.5
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' green='' yellow='' reset=''
@@ -13,6 +13,16 @@ warn() { printf '%s%s%s\n' "$yellow" "$*" "$reset" >&2; }
 ask() {
     printf '\n%s❯ %s%s ' "$action_color" "$1" "$reset" >&2
     read -r "$2" || exit 0
+}
+ask_action() {
+    ask 'Действие (Enter или q — назад):' "$1"
+    [[ -n ${!1} && ${!1} != q ]]
+}
+action_rows() {
+    local item
+    for item in "$@"; do
+        printf '  %s%2s%s  %s\n' "$yellow" "${item%%  *}" "$reset" "${item#*  }"
+    done
 }
 yes() {
     local answer
@@ -344,7 +354,9 @@ add_ports() (
     local -a protocols added=()
     ask 'Входной порт (1–65535):' port
     port_ok "$port" || { warn 'Некорректный порт.'; return 1; }
-    ask 'Протокол [1 TCP / 2 UDP / 3 оба]:' proto
+    heading 'Протокол'
+    action_rows '1  TCP' '2  UDP' '3  TCP и UDP'
+    ask_action proto || return 0
     case $proto in 1|tcp) protocols=(tcp);; 2|udp) protocols=(udp);; 3|оба) protocols=(tcp udp);; *) return 1;; esac
     ask 'IPv4 и порт назначения (например 192.0.2.10:443):' target
     ip=${target%:*}; dest=${target##*:}
@@ -405,17 +417,17 @@ ports_menu() {
                 target=$(awk '$1=="0.0.0.0"{split($4,p,"/"); print $3 ":" p[1]}' "$file") || return 1
             fi
             ids+=("$id"); labels+=("${id%-*}/${id##*-} → $target")
-            printf '  [%d]  %s\n' "${#ids[@]}" "${labels[${#labels[@]}-1]}"
+            printf '  %s[%d]%s  %s\n' "$yellow" "${#ids[@]}" "$reset" "${labels[${#labels[@]}-1]}"
         done
         (( ${#ids[@]} )) || echo '  Управляемых пробросов нет.'
-        printf '\n  1  Добавить проброс\n  2  Удалить по номеру\n  3  Все правила и соединения\n'
-        ask 'Действие (Enter — назад)' choice
+        action_rows '1  Добавить проброс' '2  Удалить по номеру' '3  Все правила и соединения'
+        ask_action choice || return 0
         case $choice in
             '') return 0;;
             1) add_ports || warn 'Добавление не завершено.';;
             2) (( ${#ids[@]} )) || continue
-               ask 'Номер проброса для удаления (Enter — назад):' selected
-               [[ -n $selected ]] || continue
+               ask 'Номер проброса для удаления (Enter или q — назад):' selected
+               [[ -n $selected && $selected != q ]] || continue
                if [[ ! $selected =~ ^[1-9][0-9]{0,5}$ ]] || (( selected > ${#ids[@]} )); then
                    warn 'Выберите номер из списка.'; continue
                fi
@@ -575,15 +587,16 @@ firewall_menu() {
     status=$(ufw status numbered) || return 1
     printf '%s\n' "$status"
     [[ $status == 'Status: active'* ]] || { echo 'UFW выключен.'; return 0; }
-    ask '1 — разрешить, 2 — блокировать, 3 — снять правило по номеру, Enter — назад:' mode
+    action_rows '1  Разрешить' '2  Блокировать' '3  Снять правило по номеру'
+    ask_action mode || return 0
     case $mode in '') return 0;; 1|2|3) ;; *) return 1;; esac
     local selected row rule_pattern
     if [[ $mode == 3 ]]; then
-        ask 'Номер строки UFW для удаления (Enter — назад):' selected
+        ask 'Номер строки UFW для удаления (Enter или q — назад):' selected
     else
-        ask 'Номер строки UFW или новый порт/протокол (Enter — назад):' selected
+        ask 'Номер строки UFW или новый порт/протокол (Enter или q — назад):' selected
     fi
-    [[ -n $selected ]] || return 0
+    [[ -n $selected && $selected != q ]] || return 0
     if [[ $selected =~ ^[1-9][0-9]{0,5}$ ]]; then
         rule_pattern="^\[[[:space:]]*$selected\][[:space:]]+"
         row=$(grep -E "$rule_pattern" <<< "$status") || { warn 'Такой строки UFW нет.'; return 1; }
@@ -646,8 +659,8 @@ dns_menu() (
         return
     fi
     resolvectl --no-pager status || return 1
-    printf '\n  1  Включить DoT · Google + резерв Cloudflare\n  2  Убрать настройку LEO\n'
-    ask 'Выберите действие (Enter — назад):' mode
+    action_rows '1  Включить DoT · Google + резерв Cloudflare' '2  Убрать настройку LEO'
+    ask_action mode || return 0
     case $mode in '') return 0;; 1|2) ;; *) return 1;; esac
     if [[ -L $file || ( -e $file && ! -f $file ) ]] ||
        { [[ -f $file ]] && ! grep -Fxq "$marker" "$file"; }; then
@@ -756,12 +769,12 @@ swap_menu() (
         swap_advice "$recommended"
         [[ $recommended != -1 ]] || return 0
         if (( recommended > 0 )); then
-            ask "Размер в ГиБ [Enter — $recommended, 0 — назад]:" size
+            ask "Размер в ГиБ [Enter — $recommended, 0 или q — назад]:" size
             size=${size:-$recommended}
         else
-            ask 'Дополнительный размер в ГиБ (Enter — назад):' size
+            ask 'Дополнительный размер в ГиБ (Enter или q — назад):' size
         fi
-        [[ -n $size && $size != 0 ]] || return 0
+        [[ -n $size && $size != 0 && $size != q ]] || return 0
         [[ $size =~ ^[1-9][0-9]{0,3}$ ]] || { warn 'Введите целое число от 1 до 9999.'; return 1; }
         (( avail >= (size+1)*1073741824 )) || { warn 'После создания должен остаться хотя бы 1 ГиБ свободного места.'; return 1; }
         echo "Создать $path ($size ГиБ), включить подкачку и её автозапуск?"
@@ -798,12 +811,12 @@ login_users() {
 ssh_access() (
     heading 'Пользователи и доступ по SSH'
     login_users
-    ask 'Имя пользователя, * — все учётные записи, Enter — назад:' account
+    ask 'Имя пользователя, * — все учётные записи, Enter или q — назад:' account
     if [[ $account == '*' ]]; then
         getent passwd | awk -F: '{print $1 "  ·  UID " $3 "  ·  " $7}'
-        ask 'Имя пользователя для просмотра ключей (Enter — назад):' account
+        ask 'Имя пользователя для просмотра ключей (Enter или q — назад):' account
     fi
-    [[ -n $account ]] || return 0
+    [[ -n $account && $account != q ]] || return 0
     [[ $account =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*[$]?$ ]] || return 1
     local entry uid home cfg files file count=0 prints client _ server sport context host
     entry=$(getent passwd "$account") || { warn 'Пользователь не найден.'; return 1; }
@@ -828,9 +841,10 @@ ssh_access() (
         fi
     done
     ((count)) || echo 'В настроенных файлах пользователя читаемые ключи не найдены.'
-    printf '%s\n' 'Политика сервера для новых соединений:' '  1  Разрешить пароль или ключ' '  2  Только публичный ключ' '  Enter  Назад'
+    heading 'Политика сервера для новых соединений'
+    action_rows '1  Разрешить пароль или ключ' '2  Только публичный ключ'
     local mode password methods
-    ask 'Выберите режим' mode
+    ask_action mode || return 0
     case $mode in
         '') return 0;;
         1) password=yes; methods=any;;
@@ -942,8 +956,9 @@ server_dashboard() {
         $1 ~ /^(nginx|apache2|caddy|haproxy|traefik|postgresql(-[0-9]+)?|mysql-server|mariadb-server|redis-server|valkey-server|docker.io|docker-ce|containerd.io|bind9|unbound|dnsmasq|openssh-server|wireguard-tools|postfix|dovecot-core|rinetd|ufw)$/ {
             printf "  %-20s %s\n",$1,$2
         }'
-    ask 'Все пакеты и версии — P, вернуться в меню — Enter' choice_dashboard
-    if [[ $choice_dashboard == [pP] ]]; then
+    action_rows '1  Все пакеты и версии'
+    ask_action choice_dashboard || return 0
+    if [[ $choice_dashboard == 1 || $choice_dashboard == [pP] ]]; then
         if command -v less >/dev/null; then LESSSECURE=1 less -FX <<< "$packages"; else printf '%s\n' "$packages"; fi
     fi
 }
@@ -993,7 +1008,7 @@ HELP
         1) heading '1 · Обзор сервера'
             printf '%s\n' 'Снимок на момент открытия: система, ресурсы, сеть, DNS и службы systemd.' \
                 'Для локального Docker показаны имена, образы и состояния всех контейнеров.' \
-                'Введите P для просмотра пакетов dpkg с версиями. В less клавиша / ищет, q закрывает список.'
+                'Введите 1 для просмотра пакетов dpkg с версиями. В less клавиша / ищет, q закрывает список.'
             ;;
         3) heading '3 · Swap'
             printf '%s\n' 'Показывает общий объём подкачки, использование и активные файлы или разделы.' \
@@ -1034,7 +1049,7 @@ check_version() {
 menu_section() {
     printf '\n%s%s%s\n' "$title_color" "$1" "$reset"
     shift
-    printf '  %s\n' "$@"
+    action_rows "$@"
 }
 main() {
     [[ $EUID == 0 ]] || { warn 'Запустите через sudo.'; return 1; }
@@ -1051,8 +1066,8 @@ main() {
         menu_section 'Сеть' ' 4  Проброс портов' ' 5  Фаервол и соединения' ' 6  DNS и шифрование'
         menu_section 'Доступ и безопасность' ' 7  Пользователи и настройки SSH' ' 8  История входов SSH' ' 9  Автообновления безопасности'
         menu_section 'Обслуживание' '10  Лимиты журналов'
-        printf '\n   0 или q  Выход     ·     Справка: номер и ?, например 1?\n'
-        ask 'Выберите действие' choice
+        printf '\n  %s 0 или q%s  Выход     ·     Справка: номер и ?, например 1?\n' "$yellow" "$reset"
+        ask_action choice || return 0
         case $choice in
             [0-9]\?|10\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) server_dashboard;; 2) clean_disk;; 3) swap_menu;;
