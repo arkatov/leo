@@ -3,11 +3,11 @@ set -uo pipefail
 export LC_ALL=C
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
-blue='' green='' yellow='' reset=''
+title_color='' green='' yellow='' reset=''
 if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
-    blue=$'\033[1;36m' green=$'\033[1;32m' yellow=$'\033[1;33m' reset=$'\033[0m'
+    title_color=$'\033[1;92m' green=$'\033[1;32m' yellow=$'\033[1;33m' reset=$'\033[0m'
 fi
-heading() { printf '\n%s━━ %s ━━%s\n' "$blue" "$1" "$reset"; }
+heading() { printf '\n%s━━ %s ━━%s\n' "$title_color" "$1" "$reset"; }
 warn() { printf '%s%s%s\n' "$yellow" "$*" "$reset" >&2; }
 ask() { read -r -p "$1 " "$2" || exit 0; }
 yes() { local answer; ask 'Продолжить? [д/N]' answer; [[ $answer == д || $answer == y ]]; }
@@ -78,7 +78,7 @@ show_iptables() {
                 if ($i=="--to-destination") dest=$(i+1)
             }
             sub(/\/32$/, "", addr)
-            printf "  %-10s %-4s %s:%s → %s\n", $2, proto, addr, port, dest
+            printf "  %-10s  %-3s  %-21s → %s\n", $2, toupper(proto), addr ":" port, dest
             found++
         }
         END { if (!found) print "  В таблице NAT нет правил DNAT." }'
@@ -191,10 +191,11 @@ for line in sys.stdin:
     if target.count(":") != 1: continue
     print(val("-p"), val("--dport"), target, val("-i") or "*", json.dumps(a), sep="|")')
     (( ${#rows[@]} )) || { echo 'Нет доступных для переноса правил PREROUTING с одним TCP/UDP-портом.'; return 0; }
+    heading 'Доступны для переноса'
     local n=0
     for row in "${rows[@]}"; do
         IFS='|' read -r proto port target iface config <<< "$row"
-        printf '  %d  %s/%s → %s (%s)\n' "$((++n))" "$port" "$proto" "$target" "$iface"
+        printf '  %s[%d]%s  %-9s → %-21s  %s\n' "$green" "$((++n))" "$reset" "$port/$proto" "$target" "$iface"
     done
     ask 'Номер проброса для переноса в LEO (Enter — назад):' selected
     [[ -n $selected ]] || return 0
@@ -230,8 +231,15 @@ list_ports() {
     list_managed_ports
     if command -v iptables >/dev/null; then show_iptables || return 1; fi
     if command -v nft >/dev/null; then
-        heading 'nftables · правила DNAT и redirect (включая совместимые с iptables)'
-        nft -n list ruleset | awk '/^[[:space:]]*table /{t=$0} /[[:space:]](dnat|redirect)([[:space:]]|$)/{print t, $0}' || return 1
+        heading 'nftables · DNAT и redirect'
+        nft -n list ruleset 2> >(sed '/^# Warning: table .* is managed by iptables-nft, do not touch!$/d' >&2) | awk '
+            $1=="table" {table=$2 "/" $3}
+            /[[:space:]](dnat|redirect)([[:space:]]|$)/ {
+                if ($1=="#") next
+                sub(/^[[:space:]]+/, "")
+                gsub(/counter packets [0-9]+ bytes [0-9]+ /, "")
+                printf "  %-10s  %s\n", table, $0
+            }'  || return 1
     fi
     if [[ -r /etc/rinetd.conf ]]; then
         awk '/^[[:space:]]*[^#[:space:]]/ && NF>=4 {print "rinetd:",$1,$2,"→",$3,$4}' /etc/rinetd.conf
@@ -479,7 +487,7 @@ main() {
         printf '%s\n' '  1  Пробросить порт' '  2  Пробросы и перенос в LEO' '  3  Удалить проброс' \
             '  4  Включить автообновления безопасности' '  5  Диски и кандидаты на очистку' \
             '  6  Очистить диск' '  7  Ограничить размер журналов' '  8  Попытки входа по SSH за 30 дней' '  0  Выход'
-        echo '  Справка: номер и ?, например 1? или 6?.'
+        echo '  Справка: номер и ?, например 1? или 6?'
         ask 'Выберите действие ›' choice
         case $choice in
             [0-8]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
