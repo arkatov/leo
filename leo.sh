@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.8.0
+readonly LEO_VERSION=1.8.1
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' white='' green='' yellow='' reset=''
@@ -470,7 +470,12 @@ Unattended-Upgrade::Allowed-Origins {
     "${distro_id}ESM:${distro_codename}-infra-security";
 };
 APT
-    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer || return 1
+    echo 'Автообновления безопасности включены. Установить также доступные обновления пакетов текущего выпуска Ubuntu?'
+    yes || return 0
+    apt-get -o DPkg::Lock::Timeout=120 update &&
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold --with-new-pkgs -y upgrade || return 1
+    [[ ! -f /run/reboot-required ]] || echo 'Для применения обновлений требуется перезагрузка.'
 }
 clean_disk() {
     heading 'Диски · всего / занято / свободно'
@@ -1277,7 +1282,7 @@ menu_help() {
 LEO при необходимости устанавливает unattended-upgrades и создаёт файл настроек APT
 /etc/apt/apt.conf.d/99leo-security. Он задаёт ежедневную проверку списков пакетов
 и установку обновлений из каналов безопасности Ubuntu, включая доступные каналы ESM.
-LEO включает таймеры apt-daily и apt-daily-upgrade. Установку выполняет APT по расписанию.
+LEO включает таймеры apt-daily и apt-daily-upgrade. Можно сразу обновить пакеты текущего выпуска Ubuntu.
 HELP
             ;;
         2) heading '2 · Диски и очистка'
