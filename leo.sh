@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.8.3
+readonly LEO_VERSION=1.8.4
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' white='' green='' yellow='' reset=''
@@ -874,7 +874,7 @@ enable_firewall() {
     fi
     echo "Включить UFW с доступом $sshport/tcp ${extra:+и $extra} и существующими правилами?"
     yes || return 0
-    package ufw && ufw insert 1 allow "$sshport/tcp" || return 1
+    package ufw && ufw prepend allow "$sshport/tcp" || return 1
     [[ -z $extra ]] || ufw allow "$extra" || return 1
     ufw --force enable || return 1
     local result
