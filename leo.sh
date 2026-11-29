@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.8.2
+readonly LEO_VERSION=1.8.3
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' white='' green='' yellow='' reset=''
@@ -46,7 +46,10 @@ ip_ok() {
 }
 package() {
     dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -qx 'install ok installed' && return
-    apt-get update && apt-get install -y "$1"
+    echo "Устанавливаю пакет $1…" >&2
+    apt-get -o APT::Update::Error-Mode=any update &&
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y "$1" </dev/null &&
+        dpkg-query -W -f='${Status}' "$1" | grep -qx 'install ok installed'
 }
 prepare_ports() {
     package rinetd || return 1
@@ -811,6 +814,7 @@ history_start() {
 tracked() (
     local history_area=$1 area=$1 history_pointer entry rc=0
     shift
+    command -v python3 >/dev/null || package python3 || return 1
     history_pointer=$(mktemp) || return 1
     trap 'rm -f "$history_pointer"' EXIT
     "$@" || rc=$?
@@ -872,7 +876,11 @@ enable_firewall() {
     yes || return 0
     package ufw && ufw insert 1 allow "$sshport/tcp" || return 1
     [[ -z $extra ]] || ufw allow "$extra" || return 1
-    ufw --force enable && ufw status numbered
+    ufw --force enable || return 1
+    local result
+    result=$(ufw status numbered) || return 1
+    printf '%s\n' "$result"
+    [[ $result == 'Status: active'* ]]
 }
 
 firewall_menu() {
@@ -1012,7 +1020,7 @@ dns_menu() (
         changed=1
         if (( ! had_backup )); then cp -a "$tmp/resolv" "$backup" || return 1; fi
         if [[ $(systemctl show -p LoadState --value "$service") == not-found ]]; then
-            apt-get update && apt-get install -y systemd-resolved || return 1
+            package systemd-resolved || return 1
         fi
         systemctl enable --now "$service" || return 1
         mv -f "$tmp/new" "$file" || return 1
@@ -1381,6 +1389,8 @@ main() {
     [[ $EUID == 0 ]] || { warn 'Запустите через sudo.'; return 1; }
     source /etc/os-release || return 1
     case "$ID/$VERSION_ID" in ubuntu/24.*|ubuntu/26.*) ;; *) warn 'Требуется Ubuntu 24.x или 26.x.'; return 1;; esac
+    command -v ss >/dev/null || package iproute2 || return 1
+    command -v flock >/dev/null || package util-linux || return 1
     exec 9>/run/leo-menu.lock || return 1
     flock -n 9 || { warn 'Меню уже открыто в другой сессии.'; return 1; }
     check_version
