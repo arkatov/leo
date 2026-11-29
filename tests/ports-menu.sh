@@ -9,6 +9,8 @@ cat > "$dir/rules" <<'RULES'
 -A PREROUTING -p tcp --dport 222 -j DNAT --to-destination 192.0.2.2:22
 RULES
 iptables() { cat "$dir/rules"; }
+history_start() { :; }
+tracked() { shift; "$@"; }
 prepare_nat() { :; }
 systemctl() { return 0; }
 ufw() { [[ $1 == status ]] && echo 'Status: active'; }

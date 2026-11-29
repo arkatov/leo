@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.7.6
+readonly LEO_VERSION=1.8.0
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' white='' green='' yellow='' reset=''
@@ -201,8 +201,13 @@ offer_ufw() {
         rule=(allow to "$bind" app "$profile")
     fi
     printf '  UFW · %s\n' "${status%%$'\n'*}"
-    printf 'Разрешить %s/%s в UFW для %s? При выключенном UFW правило сохранится.\n' "$ruleport" "$p" "${ip:-$bind}"
-    yes || return 0
+    if [[ -z $ip && $status == "Status: active"* ]]; then
+        echo "UFW · применяю разрешение $port/$p для проброса."
+        if awk -v port="$port/$p" '$1==port && $2=="ALLOW" && $3=="Anywhere" {ok=1} END{exit !ok}' <<< "$status"; then return 0; fi
+    else
+        printf 'Разрешить %s/%s в UFW для %s? При выключенном UFW правило сохранится.\n' "$ruleport" "$p" "${ip:-$bind}"
+        yes || return 0
+    fi
     [[ ! -e /etc/ufw/applications.d/$profile ]] || { warn "Профиль $profile уже существует."; return 1; }
     printf '[%s]\ntitle=LEO %s\ndescription=LEO port relay\nports=%s/%s\n' "$profile" "$id" "$ruleport" "$p" > "/etc/ufw/applications.d/$profile" || return 1
     printf '%s\n' "${rule[@]}" > "$dir/$id.ufw" || return 1
@@ -238,6 +243,7 @@ for (proto,port), rules in groups.items():
     except ValueError: continue
     print(proto,port,target,val("-i") or "*",json.dumps(a),sep="|")') || return 1
     [[ -n $rows ]] || return 0
+    history_start "Импорт DNAT" || return 1
     prepare_nat || return 1
     # Keep stdin on the terminal for nested UFW prompts.
     while IFS="|" read -r -u 3 proto port target iface config; do
@@ -382,6 +388,7 @@ add_ports() (
         [[ ! -e $dir/$port-$p.conf && ! -e $dir/$port-$p.json && -z $sockets && ! -e /etc/ufw/applications.d/LEO-$port-$p ]] || {
             warn "Порт $port/$p уже используется."; return 1; }
     done
+    history_start "Добавление $port/$proto → $target" || return 1
     prepare_ports || return 1
     rollback() { for id in "${added[@]}"; do remove_one "$id" || warn "Проверьте правило $id."; done; }
     trap rollback EXIT
@@ -398,13 +405,13 @@ add_ports() (
         ss -Hlnp"${p:0:1}" "sport = :$port" | grep -F "pid=$pid," >/dev/null || return 1
         systemctl is-enabled --quiet "leo-port@$id.service" || return 1
     done
-    trap - EXIT INT TERM
     for p in "${protocols[@]}"; do offer_ufw "$port-$p" "$p" "$port" || return 1; done
+    trap - EXIT INT TERM
 )
 ports_menu() {
     local file id target choice selected
     local -a ids labels
-    sync_ports || warn 'Импорт завершён не полностью. Доступны сохранённые пробросы и просмотр правил.'
+    tracked Порты sync_ports || warn 'Импорт завершён не полностью. Доступны сохранённые пробросы и просмотр правил.'
     while true; do
         heading 'Проброс портов'
         ids=(); labels=()
@@ -424,7 +431,7 @@ ports_menu() {
         ask_action choice || return 0
         case $choice in
             '') return 0;;
-            1) add_ports || warn 'Добавление не завершено.';;
+            1) tracked Порты add_ports || warn 'Добавление не завершено.';;
             2) (( ${#ids[@]} )) || continue
                ask 'Номер проброса для удаления (Enter или q — назад):' selected
                [[ -n $selected && $selected != q ]] || continue
@@ -432,7 +439,7 @@ ports_menu() {
                    warn 'Выберите номер из списка.'; continue
                fi
                echo "Удалить ${labels[selected-1]} и отключить автозапуск?"
-               if yes; then delete_port "${ids[selected-1]}" || return 1; fi;;
+               if yes; then tracked Порты delete_port "${ids[selected-1]}" || return 1; fi;;
             3) list_ports || return 1;;
             *) warn 'Введите номер действия.';;
         esac
@@ -440,6 +447,7 @@ ports_menu() {
 }
 delete_port() {
     local id=$1
+    history_start "Удаление $id" || return 1
     if [[ -f $dir/$id.json ]]; then
         remove_ufw "$id" && python3 /usr/local/lib/leo/nat.py delete "$dir/$id.json" &&
             systemctl disable --now "leo-nat@$id.service" && rm "$dir/$id.json" || return 1
@@ -472,6 +480,10 @@ clean_disk() {
     journalctl --disk-usage && du -sh /var/log /var/cache/apt/archives || return 1
     heading 'Пакеты для автоудаления, включая устаревшие ядра'
     apt-get -s autoremove || return 1
+    local disk_action
+    action_rows '1  Что занимает место' '2  Перейти к очистке'
+    ask_action disk_action || return 0
+    case $disk_action in 1) disk_usage_report; return;; 2) ;; *) return 1;; esac
     echo 'Очистить кэш скачанных пакетов и сократить архив журнала до 64 МБ?'
     yes || return 0
     apt-get clean && journalctl --rotate --vacuum-size=64M || return 1
@@ -573,6 +585,275 @@ firewall_port_clear() {
         fi
     done
 }
+port_report() {
+    local spec port proto result tool mappings destinations ip dest
+    ask 'Порт/протокол, например 222/tcp (Enter или q — назад):' spec
+    [[ -n $spec && $spec != q ]] || return 0
+    port=${spec%/*}; proto=${spec##*/}
+    port_ok "$port" && [[ $proto == tcp || $proto == udp ]] || { warn 'Введите порт/tcp или порт/udp.'; return 1; }
+    heading "$spec · слушатели на хосте"
+    result=$(ss -Hlnp"${proto:0:1}" "sport = :$port") || return 1
+    echo "${result:-  Слушателей нет.}"
+    if [[ $proto == tcp ]]; then
+        ss -Hnt state established "sport = :$port" | awk 'END{print "  Установленные локальные соединения:",NR}' || return 1
+    fi
+    heading 'UFW · явные правила для порта'
+    if command -v ufw >/dev/null; then
+        ufw status numbered | awk -v p="$spec" '/^Status:/ || index(" "$0" "," "p" "){print}' || return 1
+        echo '  Профили, диапазоны и политика по умолчанию проверяются в полном списке UFW.'
+    else echo '  UFW не установлен.'; fi
+    heading 'Docker · публикации на хосте'
+    if command -v docker >/dev/null; then
+        timeout 5 docker --host unix:///var/run/docker.sock ps --format '{{.Names}} {{.Ports}}' |
+            awk -v p="$port" -v proto="$proto" '{for(i=2;i<=NF;i++){
+                split($i,a,"->"); if(!a[2])continue; sub(/,$/,"",a[2]); split(a[2],t,"/")
+                sub(/^.*:/,"",a[1]); split(a[1],b,"-")
+                if(t[2]==proto && p+0>=b[1]+0 && p+0<=(b[2]?b[2]:b[1])+0){print; break}
+            }}' || warn 'Docker недоступен.'
+    else echo '  Docker не установлен.'; fi
+    heading 'Назначения · простые пробросы'
+    destinations=''
+    if [[ -f $dir/$port-$proto.conf ]]; then
+        destinations=$(awk -v p="$spec" '$2==p {split($4,a,"/"); print $3 ":" a[1]}' "$dir/$port-$proto.conf")
+    fi
+    for tool in iptables ip6tables; do
+        command -v "$tool" >/dev/null || continue
+        mappings=$("$tool" -t nat -S | awk -v p="$port" -v proto="$proto" '
+            / -j DNAT / {pr="";pt="";dst=""; for(i=1;i<NF;i++){
+            if($i=="-p")pr=$(i+1); if($i=="--dport")pt=$(i+1); if($i=="--to-destination")dst=$(i+1)
+            } if(pr==proto && pt==p) print dst}') || return 1
+        destinations+=$'\n'"$mappings"
+    done
+    destinations=$(printf '%s\n' "$destinations" | awk 'NF && !seen[$0]++')
+    [[ -n $destinations ]] || { echo '  Совпадений в LEO и iptables не найдено.'; return 0; }
+    printf '  %s\n' "$destinations"
+    [[ $proto == tcp ]] || return 0
+    while IFS= read -r result; do
+        ip=${result%:*}; dest=${result##*:}
+        ip_ok "$ip" && port_ok "$dest" || continue
+        if timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$ip" "$dest" 2>/dev/null; then
+            printf '  %s · TCP-соединение с сервера установлено\n' "$result"
+        else printf '  %s · TCP-соединение установить не удалось\n' "$result"; fi
+    done <<< "$destinations"
+}
+disk_usage_report() {
+    local path
+    ask 'Каталог или точка монтирования [Enter — /, q — назад]:' path
+    [[ $path != q ]] || return 0
+    path=${path:-/}
+    [[ $path == /* && -d $path ]] || { warn 'Укажите существующий абсолютный путь.'; return 1; }
+    heading "Крупнейшие каталоги · $path"
+    du -x -h --max-depth=1 -- "$path" | sort -hr | sed -n '1,16p' || return 1
+    journalctl --disk-usage
+    printf '  Кэш APT: '; du -sh /var/cache/apt/archives
+    if command -v docker >/dev/null; then
+        heading 'Docker · образы, контейнеры и тома'
+        timeout 30 docker --host unix:///var/run/docker.sock system df || warn 'Статистика Docker недоступна.'
+    fi
+}
+health_report() {
+    heading 'Требует внимания'
+    local failed alerts
+    failed=$(systemctl --failed --type=service --no-legend --plain --no-pager) || return 1
+    alerts=$(df -P -x tmpfs -x devtmpfs -x squashfs | awk 'NR>1 && $5+0>=85 {print "  Диск",$6,"заполнен на",$5}') || return 1
+    if [[ -n $failed ]]; then printf '%s\n' "$failed" | awk '{print "  Сбой службы:",$1}'; fi
+    [[ -z $alerts ]] || echo "$alerts"
+    local memory
+    memory=$(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2} END{if(t && a/t<0.10) print "  Доступно меньше 10% RAM."}' /proc/meminfo) || return 1
+    [[ -z $memory ]] || echo "$memory"
+    if [[ -e /run/reboot-required ]]; then echo '  После обновлений требуется перезагрузка.'
+    elif [[ -z $alerts$failed$memory ]]; then echo '  Проверки дисков, RAM и служб пройдены.'; fi
+}
+dot_report() {
+    heading 'DoT · проверка ответа через TLS'
+    python3 - <<'PYDOT'
+import os, socket, ssl, struct, time
+ctx = ssl.create_default_context()
+for host, ip in [("dns.google","8.8.8.8"),("dns.google","8.8.4.4"),("one.one.one.one","1.1.1.1"),("one.one.one.one","1.0.0.1")]:
+    start = time.monotonic()
+    ident = os.urandom(2)
+    query = ident + bytes.fromhex("01000001000000000000") + b"\x07example\x03org\x00\x00\x01\x00\x01"
+    try:
+        with socket.create_connection((ip,853),timeout=3) as tcp, ctx.wrap_socket(tcp,server_hostname=host) as tls, tls.makefile("rb") as reader:
+            tls.sendall(struct.pack("!H",len(query)) + query)
+            length, = struct.unpack("!H",reader.read(2))
+            response = reader.read(length)
+            if len(response)!=length or length<12 or response[:2]!=ident or not response[2]&128 or response[3]&15 or response[6:8]==b"\x00\x00":
+                raise ValueError("нет успешного DNS-ответа")
+        print(f"  {ip:9} {host:16} OK · {(time.monotonic()-start)*1000:.0f} мс",flush=True)
+    except (OSError,ValueError,struct.error) as e:
+        print(f"  {ip:9} {host:16} ошибка · {e}",flush=True)
+PYDOT
+}
+
+
+history_engine() {
+    python3 - "$@" <<'PYHISTORY'
+import base64, difflib, json, os, re, shlex, shutil, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+operation, area, folder = sys.argv[1:4]
+folder = Path(folder)
+paths = {
+    "SSH": ["/etc/ssh/sshd_config.d/00-leo-access.conf"],
+    "DNS": ["/etc/systemd/resolved.conf.d/99-leo-dot.conf", "/etc/resolv.conf", "/etc/systemd/resolved.conf.d/.leo-resolv.conf.original"],
+    "UFW": ["/etc/ufw/user.rules", "/etc/ufw/user6.rules"]
+}
+run = subprocess.run
+def output(*cmd):
+    return subprocess.check_output(cmd,text=True)
+def chain():
+    return [shlex.split(x)[2:] for x in output("iptables","-w","5","-t","nat","-S","PREROUTING").splitlines() if x.startswith("-A ")]
+def snapshot():
+    files = list(map(Path,paths.get(area,paths["UFW"])))
+    units = {}
+    if area=="Порты":
+        files.append(Path("/etc/iptables/rules.v4"))
+        files.extend(Path("/etc/ufw/applications.d").glob("LEO-*"))
+        for p in Path("/etc/leo/ports").glob("*"):
+            if not re.fullmatch(r"[0-9]+-(tcp|udp)\.(conf|json|ufw)",p.name): continue
+            files.append(p)
+            if p.suffix==".ufw": continue
+            name=("leo-nat@" if p.suffix==".json" else "leo-port@")+p.stem+".service"
+            units[name]=[run(["systemctl",op,"--quiet",name]).returncode==0 for op in ("is-enabled","is-active")]
+    data={}
+    for p in files:
+        if area=="DNS" and p.is_symlink():
+            data[str(p)]={"link":os.readlink(p)}
+            continue
+        if p.is_symlink(): raise ValueError(f"Символическая ссылка: {p}")
+        if not p.exists(): continue
+        st=p.stat()
+        data[str(p)]=[base64.b64encode(p.read_bytes()).decode(),stat.S_IMODE(st.st_mode),st.st_uid,st.st_gid]
+    ufw_active=output("ufw","status").splitlines()[0] if area in ("UFW","Порты") and shutil.which("ufw") else ""
+    return {"ufw":ufw_active,"files":data,"units":units,"chain":chain() if area=="Порты" and shutil.which("iptables") else []}
+
+def restore(fr,to):
+    for unit in fr["units"].keys()-to["units"].keys():
+        run(["systemctl","disable","--now",unit],check=True)
+    for name in fr["files"].keys() | to["files"].keys():
+        record=to["files"].get(name)
+        if fr["files"].get(name)==record: continue
+        p=Path(name)
+        if record is None: p.unlink(missing_ok=True); continue
+        if isinstance(record,dict):
+            with tempfile.TemporaryDirectory(dir=p.parent) as tmp:
+                link=Path(tmp)/"link"
+                link.symlink_to(record["link"])
+                os.replace(link,p)
+            continue
+        with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f:
+            f.write(base64.b64decode(record[0]))
+            os.fchown(f.fileno(),record[2],record[3])
+            os.fchmod(f.fileno(),record[1])
+        os.replace(f.name,p)
+    if area=="SSH":
+        run(["/usr/sbin/sshd","-t"],check=True)
+        run(["systemctl","reload","ssh.service"],check=True)
+    if area=="DNS":
+        run(["systemctl","restart","systemd-resolved.service"],check=True)
+        run(["timeout","12","getent","ahostsv4","example.org"],check=True,stdout=subprocess.DEVNULL)
+    if area in ("Порты","UFW") and any(fr["files"].get(str(p))!=to["files"].get(str(p)) for p in paths["UFW"]):
+        run(["ufw","reload"],check=True)
+    if area=="Порты":
+        for unit,(enabled,active) in to["units"].items():
+            stem=unit.split("@")[1].removesuffix(".service")
+            config="/etc/leo/ports/"+stem+(".json" if unit.startswith("leo-nat") else ".conf")
+            if fr["units"].get(unit)==[enabled,active] and fr["files"].get(config)==to["files"].get(config): continue
+            run(["systemctl","enable" if enabled else "disable",unit],check=True)
+            run(["systemctl","restart" if active else "stop",unit],check=True)
+        if shutil.which("iptables"):
+            current=chain()
+            desired=to["chain"]
+            # Preserve common chains/jumps; remove and insert only differing entries.
+            match=difflib.SequenceMatcher(None,list(map(tuple,current)),list(map(tuple,desired)),autojunk=False)
+            for tag,i,j,k,l in reversed(match.get_opcodes()):
+                if tag=="equal": continue
+                for n in range(j-1,i-1,-1):
+                    run(["iptables","-w","5","-t","nat","-D","PREROUTING",str(n+1)],check=True)
+                for n,rule in enumerate(desired[k:l],start=i+1):
+                    run(["iptables","-w","5","-t","nat","-I","PREROUTING",str(n),*rule],check=True)
+
+try:
+    state=snapshot()
+    if operation in ("before","after"):
+        (folder/operation).write_text(json.dumps(state,sort_keys=True))
+    else:
+        before=json.loads((folder/"before").read_text())
+        after=json.loads((folder/"after").read_text())
+        source,target=(after,before) if operation=="undo" else (before,after)
+        if state!=source: sys.exit("Конфликт: состояние изменилось. Отмена остановлена.")
+        try:
+            restore(source,target)
+            if snapshot()!=target: raise ValueError("проверка состояния после отката не прошла")
+        except Exception:
+            restore(snapshot(),source)
+            raise
+except (ValueError,OSError,subprocess.SubprocessError) as exc:
+    sys.exit(str(exc))
+PYHISTORY
+}
+history_start() {
+    local root=/var/lib/leo/history
+    install -d -m 700 "$root" || return 1
+    local entry
+    entry=$(mktemp -d "$root/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX") || return 1
+    printf '%s\n' "$entry" > "$history_pointer" || return 1
+    printf '%s\n' "$history_area" > "$entry/area" &&
+        printf '%s\n' "$1" > "$entry/action" &&
+        history_engine before "$history_area" "$entry"
+}
+tracked() (
+    local history_area=$1 area=$1 history_pointer entry rc=0
+    shift
+    history_pointer=$(mktemp) || return 1
+    trap 'rm -f "$history_pointer"' EXIT
+    "$@" || rc=$?
+    [[ -s $history_pointer ]] || return "$rc"
+    entry=$(cat "$history_pointer")
+    [[ -f $entry/before ]] || return 1
+    history_engine after "$area" "$entry" || return 1
+    if cmp -s "$entry/before" "$entry/after"; then
+        rm -f "$entry"/{before,after,area,action} && rmdir "$entry"
+    else echo "Запись в истории: ${entry##*/} · $area"; fi
+    return "$rc"
+)
+history_menu() {
+    local root=/var/lib/leo/history entry area pick
+    local -a entries=()
+    heading 'История изменений · UTC'
+    for entry in "$root"/*; do
+        [[ -f $entry/after ]] || continue
+        entries+=("$entry")
+        printf '  %s%2d%s  %s  ·  %s%s\n' "$white" "${#entries[@]}" "$reset" "${entry##*/}" "$(cat "$entry/area") · $(cat "$entry/action")" "$(if [[ -e $entry/undone ]]; then echo ' · отменено'; fi)"
+    done
+    (( ${#entries[@]} )) || { echo '  Изменений пока нет.'; return 0; }
+    ask 'Номер операции для отката (Enter или q — назад):' pick
+    [[ -n $pick && $pick != q ]] || return 0
+    [[ $pick =~ ^[1-9][0-9]{0,6}$ ]] && ((pick<=${#entries[@]})) || return 1
+    entry=${entries[pick-1]}; area=$(cat "$entry/area")
+    [[ ! -e $entry/undone ]] || { echo 'Уже отменено.'; return 0; }
+    echo "Вернуть состояние до операции «$area»?"
+    yes || return 0
+    local timer=''
+    if [[ $area == SSH ]]; then
+        timer="leo-history-ssh-${entry##*/}-$RANDOM"
+        { declare -f history_engine; printf '%s\n' 'history_engine redo SSH "$1"'; } > "$entry/ssh-guard" || return 1
+        systemd-run --quiet --unit="$timer" --on-active=2min /bin/bash "$entry/ssh-guard" "$entry" || return 1
+    fi
+    history_engine undo "$area" "$entry" || return 1
+    if [[ -n $timer ]]; then
+        printf 'Проверьте новый вход. Сохранить откат? (y/n) ' >&2
+        local answer
+        if ! read -rt 90 answer || [[ $answer != [yY] ]]; then
+            history_engine redo "$area" "$entry" || return 1
+            systemctl stop "$timer.timer"; return
+        fi
+        systemctl stop "$timer.timer" || return 1
+    fi
+    touch "$entry/undone"
+}
+
 firewall_menu() {
     port_activity || return 1
     if command -v docker >/dev/null; then
@@ -582,14 +863,18 @@ firewall_menu() {
     list_managed_ports
     if command -v iptables >/dev/null; then show_iptables || return 1; fi
     heading 'UFW · входящие соединения и пересылка'
-    command -v ufw >/dev/null || { echo 'UFW не установлен.'; return 0; }
     local status mode port proto snapshot ids id marker
-    status=$(ufw status numbered) || return 1
+    status='UFW не установлен.'
+    if command -v ufw >/dev/null; then status=$(ufw status numbered) || return 1; fi
     printf '%s\n' "$status"
-    [[ $status == 'Status: active'* ]] || { echo 'UFW выключен.'; return 0; }
-    action_rows '1  Разрешить' '2  Блокировать' '3  Снять правило по номеру'
+    if [[ $status == 'Status: active'* ]]; then
+        action_rows '1  Разрешить' '2  Блокировать' '3  Снять правило по номеру'
+    fi
+    action_rows '4  Проверить конкретный порт'
     ask_action mode || return 0
-    case $mode in '') return 0;; 1|2|3) ;; *) return 1;; esac
+    if [[ $mode == 4 ]]; then port_report; return; fi
+    [[ $status == 'Status: active'* ]] || return 1
+    case $mode in 1|2|3) ;; *) return 1;; esac
     local selected row rule_pattern
     if [[ $mode == 3 ]]; then
         ask 'Номер строки UFW для удаления (Enter или q — назад):' selected
@@ -616,6 +901,7 @@ firewall_menu() {
         snapshot=$(ufw status numbered) || return 1
         [[ $(grep -E "$rule_pattern" <<< "$snapshot") == "$row" ]] || {
             warn 'Список UFW изменился. Выберите правило заново.'; return 1; }
+        history_start "Снятие $row" || return 1
         ufw --force delete "$selected" && ufw status numbered
         return
     fi
@@ -641,6 +927,7 @@ firewall_menu() {
             END{exit !found}' <<< "$snapshot"; then
             echo 'Такое правило уже существует. Действие определяет порядок правил UFW.'; return 0
         fi
+        history_start "$action $port/$proto" || return 1
         if [[ $mode == 1 ]]; then ufw allow "$port/$proto" comment "$marker" || return 1
         else ufw insert 1 deny "$port/$proto" comment "$marker" || return 1; fi
     fi
@@ -653,24 +940,17 @@ dns_menu() (
     local file="$folder/99-leo-dot.conf" marker='# Managed by LEO: Google DoT'
     local servers="8.8.8.8#dns.google 8.8.4.4#dns.google 1.1.1.1#one.one.one.one 1.0.0.1#one.one.one.one"
     local endpoint mode tmp global
-    if ! command -v resolvectl >/dev/null || ! systemctl is-active --quiet "$service"; then
-        warn 'systemd-resolved недоступен. Текущие DNS-серверы:'
-        awk '$1=="nameserver"{print "  "$2}' /etc/resolv.conf
-        return
-    fi
-    resolvectl --no-pager status || return 1
-    action_rows '1  Включить DoT · Google + резерв Cloudflare' '2  Убрать настройку LEO'
+    action_rows '1  Включить DoT · Google + резерв Cloudflare' '2  Убрать настройку LEO' '3  Проверить Google и Cloudflare по TLS'
+    if command -v resolvectl >/dev/null; then resolvectl --no-pager status || warn 'Состояние резолвера недоступно.'; fi
     ask_action mode || return 0
+    if [[ $mode == 3 ]]; then dot_report; return; fi
     case $mode in '') return 0;; 1|2) ;; *) return 1;; esac
     if [[ -L $file || ( -e $file && ! -f $file ) ]] ||
        { [[ -f $file ]] && ! grep -Fxq "$marker" "$file"; }; then
         warn "Путь $file занят сторонней конфигурацией."; return 1
     fi
     if [[ $mode == 1 ]]; then
-        if ! awk '$1=="nameserver" {n++; if($2!="127.0.0.53" && $2!="127.0.0.54") other++}
-                   END {exit !(n && !other)}' /etc/resolv.conf; then
-            warn 'В /etc/resolv.conf используется другой DNS. Сначала настройте системный stub systemd-resolved.'; return 1
-        fi
+        echo 'LEO сохранит текущий resolv.conf, при необходимости установит systemd-resolved и включит локальный DNS.'
         echo 'Основной DNS: 8.8.8.8 и 8.8.4.4, TLS с проверкой dns.google, исходящий TCP 853.'
         echo 'Резерв Cloudflare: 1.1.1.1 и 1.0.0.1, TLS с проверкой one.one.one.one.'
         echo 'Домены VPN и DNS с отдельной маршрутизацией могут использовать настройки интерфейса.'
@@ -679,16 +959,25 @@ dns_menu() (
         echo 'Удалить настройку LEO и применить остальные параметры systemd-resolved?'
     fi
     yes || return 0
+    history_start "Политика DoT · действие $mode" || return 1
     install -d "$folder" || return 1
     tmp=$(mktemp -d "$folder/.leo-dot.XXXXXXXX") || return 1
-    local changed=0
+    local changed=0 backup="$folder/.leo-resolv.conf.original" stub=/run/systemd/resolve/stub-resolv.conf
+    local had_backup=0 was_active=0 was_enabled=0
+    [[ -e $backup || -L $backup ]] && had_backup=1
+    systemctl is-active --quiet "$service" && was_active=1
+    systemctl is-enabled --quiet "$service" && was_enabled=1
+    cp -a /etc/resolv.conf "$tmp/resolv" || return 1
     finish_dns() {
         if (( changed )); then
             warn 'Восстанавливаю предыдущую конфигурацию DNS.'
             if [[ -f $tmp/previous ]]; then mv -f "$tmp/previous" "$file"; else rm -f "$file"; fi &&
-                systemctl restart "$service" || { warn "Ошибка отката. Проверьте $file и $tmp."; return 1; }
+                cp -a --remove-destination "$tmp/resolv" /etc/resolv.conf || { warn "Ошибка отката. Проверьте $tmp."; return 1; }
+            if (( was_active )); then systemctl restart "$service"; else systemctl stop "$service"; fi
+            (( was_enabled )) || systemctl disable "$service"
+            (( had_backup )) || rm -f "$backup"
         fi
-        rm -f "$tmp/new" "$tmp/previous" && rmdir "$tmp"
+        rm -f "$tmp/new" "$tmp/previous" "$tmp/resolv" && rmdir "$tmp"
     }
     trap finish_dns EXIT
     trap 'exit 1' INT TERM HUP
@@ -698,6 +987,11 @@ dns_menu() (
             'FallbackDNS=' 'Domains=~.' 'DNSOverTLS=yes' > "$tmp/new" || return 1
         chmod 644 "$tmp/new" || return 1
         changed=1
+        if (( ! had_backup )); then cp -a "$tmp/resolv" "$backup" || return 1; fi
+        if [[ $(systemctl show -p LoadState --value "$service") == not-found ]]; then
+            apt-get update && apt-get install -y systemd-resolved || return 1
+        fi
+        systemctl enable --now "$service" || return 1
         mv -f "$tmp/new" "$file" || return 1
     else
         changed=1
@@ -705,14 +999,19 @@ dns_menu() (
     fi
     systemctl restart "$service" || return 1
     if [[ $mode == 1 ]]; then
+        [[ -f $stub ]] && ln -sfnT "$stub" /etc/resolv.conf || return 1
         global=$(resolvectl --no-pager status | awk '/^Link [0-9]+/{links=1} !links') || return 1
         [[ $global == *'+DNSOverTLS'* && $global == *'~.'* ]] ||
             { warn 'Активные глобальные настройки отличаются от выбранных.'; return 1; }
         for endpoint in $servers; do
             [[ $global == *"$endpoint"* ]] || { warn "DNS-сервер $endpoint отсутствует."; return 1; }
         done
+        timeout 15 resolvectl --cache=no --protocol=dns query example.org || return 1
+    elif (( had_backup )); then
+        cp -a --remove-destination "$backup" /etc/resolv.conf || return 1
     fi
-    timeout 12 resolvectl --cache=no --protocol=dns query example.org || return 1
+    timeout 12 getent ahostsv4 example.org >/dev/null || return 1
+    if [[ $mode == 2 ]]; then rm -f "$backup" || return 1; fi
     changed=0
     echo 'Настройки применены. Системный DNS-запрос выполнен.'
 )
@@ -864,6 +1163,7 @@ ssh_access() (
     yes || return 0
     local target=/etc/ssh/sshd_config.d/00-leo-access.conf backup timer
     /usr/sbin/sshd -t || return 1
+    history_start "Режим $methods для новых SSH-соединений" || return 1
     backup=$(mktemp -d /run/leo-ssh.XXXXXXXX) || return 1
     timer="leo-ssh-rollback-${backup##*.}"
     if [[ -e $target ]]; then cp -p "$target" "$backup/original" || return 1; fi
@@ -911,6 +1211,7 @@ server_dashboard() {
     printf '  Среда: %s  ·  Доступно CPU: %s\n' "${virt:-неизвестно}" "$(nproc)"
     awk '{printf "  Время работы: %d д %d ч %d мин\n", $1/86400, ($1%86400)/3600, ($1%3600)/60}' /proc/uptime
     awk '{printf "  Нагрузка за 1 / 5 / 15 мин: %s / %s / %s\n",$1,$2,$3}' /proc/loadavg
+    health_report || warn 'Сводка состояния неполная.'
     heading 'Ресурсы'
     awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {avail=$2}
          END {if(total) printf "  RAM       %.1f / %.1f ГиБ занято  ·  %.1f ГиБ доступно\n",(total-avail)/1048576,total/1048576,avail/1048576}' /proc/meminfo
@@ -983,7 +1284,7 @@ HELP
             cat <<'HELP'
 Сначала LEO показывает занятое и свободное место, размеры кэша APT и журналов,
 затем список пакетов, которые APT предлагает удалить, включая устаревшие ядра.
-Нажмите Enter или n, чтобы выйти. Ответ y очищает кэш APT и сокращает архивы journald
+Для поиска крупных каталогов выберите 1, для очистки — 2. Ответ y очищает кэш APT и сокращает архивы journald
 до 64 МБ. Удаление перечисленных пакетов подтверждается отдельно.
 Очистка журналов сокращает историю SSH. Постоянные лимиты задаёт пункт 10.
 HELP
@@ -1027,6 +1328,8 @@ HELP
             echo 'Показывает DNS и домены маршрутизации для каждого интерфейса. Google и резерв Cloudflare используют исходящий TCP 853.'
             echo 'LEO сохраняет глобальную настройку systemd-resolved, проверяет запрос без кэша и при ошибке возвращает прежнюю конфигурацию.'
             echo 'Действие 2 удаляет только файл LEO. VPN и отдельные домены могут применять свои параметры DNS.' ;;
+        11) heading '11 · История и откат'
+            echo 'Выберите запись SSH, DNS, UFW или пробросов. LEO сверит текущие настройки со снимком перед откатом.' ;;
     esac
 }
 check_version() {
@@ -1065,15 +1368,15 @@ main() {
         menu_section 'Система' ' 1  Обзор сервера' ' 2  Диски и очистка' ' 3  Подкачка (Swap)'
         menu_section 'Сеть' ' 4  Проброс портов' ' 5  Фаервол и соединения' ' 6  DNS и шифрование'
         menu_section 'Доступ и безопасность' ' 7  Пользователи и настройки SSH' ' 8  История входов SSH' ' 9  Автообновления безопасности'
-        menu_section 'Обслуживание' '10  Лимиты журналов'
+        menu_section 'Обслуживание' '10  Лимиты журналов' '11  История и откат'
         printf '\n  %s 0 или q%s  Выход     ·     Справка: номер и ?, например 1?\n' "$white" "$reset"
         ask_action choice || return 0
         case $choice in
-            [0-9]\?|10\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
+            [0-9]\?|1[01]\?) menu_help "${choice%?}"; ask 'Enter — вернуться в меню' choice; continue;;
             1) server_dashboard;; 2) clean_disk;; 3) swap_menu;;
-            4) ports_menu;; 5) firewall_menu;; 6) dns_menu;;
-            7) ssh_access;; 8) ssh_history;; 9) updates;;
-            10) limit_logs;; 0|q) return 0;;
+            4) ports_menu;; 5) tracked UFW firewall_menu;; 6) tracked DNS dns_menu;;
+            7) tracked SSH ssh_access;; 8) ssh_history;; 9) updates;;
+            10) limit_logs;; 11) history_menu;; 0|q) return 0;;
             *) warn 'Введите номер из меню.'; continue;;
         esac
         if (( $? )); then warn 'Не удалось завершить действие. Подробности выше.'
