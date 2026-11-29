@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export LC_ALL=C
-readonly LEO_VERSION=1.8.1
+readonly LEO_VERSION=1.8.2
 dir=/etc/leo/ports
 unit=/etc/systemd/system/leo-port@.service
 action_color='' title_color='' white='' green='' yellow='' reset=''
@@ -859,6 +859,22 @@ history_menu() {
     touch "$entry/undone"
 }
 
+enable_firewall() {
+    local connection=${SSH_CONNECTION:-} extra
+    local sshport=${connection##* }
+    port_ok "$sshport" || { warn 'Не удалось определить порт текущего SSH-подключения.'; return 1; }
+    ask 'Дополнительный входящий порт/протокол (Enter — только SSH, q — назад):' extra
+    [[ $extra != q ]] || return 0
+    if [[ -n $extra ]]; then
+        [[ $extra =~ ^[0-9]+/(tcp|udp)$ ]] && port_ok "${extra%/*}" || return 1
+    fi
+    echo "Включить UFW с доступом $sshport/tcp ${extra:+и $extra} и существующими правилами?"
+    yes || return 0
+    package ufw && ufw insert 1 allow "$sshport/tcp" || return 1
+    [[ -z $extra ]] || ufw allow "$extra" || return 1
+    ufw --force enable && ufw status numbered
+}
+
 firewall_menu() {
     port_activity || return 1
     if command -v docker >/dev/null; then
@@ -875,8 +891,10 @@ firewall_menu() {
     if [[ $status == 'Status: active'* ]]; then
         action_rows '1  Разрешить' '2  Блокировать' '3  Снять правило по номеру'
     fi
+    [[ $status == 'Status: active'* ]] || action_rows '5  Включить UFW с сохранением доступа по SSH'
     action_rows '4  Проверить конкретный порт'
     ask_action mode || return 0
+    if [[ $mode == 5 && $status != 'Status: active'* ]]; then enable_firewall; return; fi
     if [[ $mode == 4 ]]; then port_report; return; fi
     [[ $status == 'Status: active'* ]] || return 1
     case $mode in 1|2|3) ;; *) return 1;; esac
